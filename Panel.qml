@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Govee popup.
@@ -522,8 +523,8 @@ Panel {
 
   // ---- look ----------------------------------------------------------
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color surface: Util.alpha(foreground, 0.05)
@@ -546,7 +547,7 @@ Panel {
     if (!device || device.power !== true || device.online === false) return Util.alpha(root.foreground, 0.15)
     if (device.mode === "temp" && device.colorTemp) return kelvinColor(device.colorTemp)
     if (device.mode === "color" && device.color) return device.color
-    return Color.accent
+    return Commons.Color.accent
   }
 
   function describe(device) {
@@ -574,7 +575,7 @@ Panel {
     text: label
     bordered: outlined
     foreground: root.foreground
-    accent: Color.accent
+    accent: Commons.Color.accent
     fontFamily: root.fontFamily
     fontSize: Style.font.bodySmall
     opacity: enabled ? 1 : 0.4
@@ -824,7 +825,7 @@ Panel {
     radius: Style.cornerRadius
     color: row.selected ? Util.alpha(root.foreground, 0.09) : root.surface
     border.width: row.selected && root.keyboardUsed ? Math.max(1, Style.space(2)) : 0
-    border.color: Color.accent
+    border.color: Commons.Color.accent
     opacity: row.online ? 1 : 0.5
 
     Column {
@@ -1313,7 +1314,7 @@ Panel {
                 subtitle: modelData.onCount + " of " + modelData.members.length + " on"
                           + (modelData.power && typeof modelData.brightness === "number"
                              ? " · " + modelData.brightness + "%" : "")
-                dot: modelData.power ? Color.accent : Util.alpha(root.foreground, 0.15)
+                dot: modelData.power ? Commons.Color.accent : Util.alpha(root.foreground, 0.15)
                 isOn: modelData.power
                 hasBrightness: modelData.supports.brightness === true
                 brightness: modelData.brightness || 100

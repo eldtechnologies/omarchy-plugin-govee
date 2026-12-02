@@ -19,6 +19,14 @@ BarWidget {
   readonly property string iconOn: "󰌵"
   readonly property string iconOff: "󰌶"
 
+  // A left or right bar is only root.barSize wide, so the "setup" hint that
+  // sits beside the bulb on a horizontal bar is left to the tooltip there and
+  // the widget stays a single glyph in the bar's icon slot.
+  readonly property string barText: {
+    if (!root.configured && !root.vertical) return root.iconOff + "  setup"
+    return root.anyOn ? root.iconOn : root.iconOff
+  }
+
   // Shape contract for Bar.findPanelWidget popout routing.
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
   readonly property bool popoutSwitchClosing: panelLoader.item
@@ -96,7 +104,7 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: !root.configured ? root.iconOff + "  setup" : root.anyOn ? root.iconOn : root.iconOff
+    text: root.barText
     labelVisible: true
     hasVisualContent: text !== ""
     horizontalMargin: 9.625

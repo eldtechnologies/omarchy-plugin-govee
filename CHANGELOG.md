@@ -3,6 +3,20 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-govee --version` reads it from there.
 
+## 0.3.1 — 2026-12-02
+
+Compatibility with Omarchy 4.5 / 4.6 (Qt 6.12) and the plugin marketplace's
+checks.
+
+### Fixed
+
+- Qt 6.12 has a `Color` type of its own that hides the shell's theme
+  colours. The panel now reaches them as `Commons.Color`, so it keeps the
+  theme's accent and fallback colours.
+- On a left or right bar the widget is a single bulb. The "setup" label it
+  shows before the lights are connected did not fit there; the tooltip says
+  it instead.
+
 ## 0.3.0 — 2026-10-13
 
 Security hardening, after a full review of the plugin before its marketplace

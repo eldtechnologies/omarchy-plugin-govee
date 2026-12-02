@@ -12,7 +12,7 @@ command line.
 In the bar it is a single bulb. It lights up, in your theme's accent colour,
 while any light is on.
 
-Version 0.3.0 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
+Version 0.3.1 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
 
 > **Unofficial.** This is an independent community plugin. It is not made,
 > endorsed, or supported by Govee or by the Omarchy project.
