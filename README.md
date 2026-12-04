@@ -12,7 +12,7 @@ command line.
 In the bar it is a single bulb. It lights up, in your theme's accent colour,
 while any light is on.
 
-Version 0.3.1 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
+Version 0.3.2 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
 
 > **Unofficial.** This is an independent community plugin. It is not made,
 > endorsed, or supported by Govee or by the Omarchy project.
@@ -100,7 +100,9 @@ down, and costs nothing from the cloud quota. Two things are needed:
 
 Lights on the LAN are matched to their cloud entries automatically, so they
 keep their names and scenes. If a light stops answering on the LAN, commands
-fall back to the cloud.
+fall back to the cloud. Before each command the plugin asks the address it
+remembers for a light which light is there, and sends only if it is still
+that one: an address your router has given to another device gets nothing.
 
 Only replies from a network your computer is directly on count, one light
 per address. The plugin remembers LAN-only lights for a month after it last
@@ -249,9 +251,12 @@ the key is `bin/eld-govee`, a Python script that uses only the standard
 library:
 
 - **LAN**: discovery is a multicast `scan` to 239.255.255.250:4001; lights
-  answer on UDP 4002 and take commands on 4003. After each command the helper
-  asks the light for its status, which confirms it heard. Commands go to the
-  address the reply came from, never to an address named inside a packet.
+  answer on UDP 4002 and take commands on 4003. Before each command the
+  helper sends the same `scan` to the light's remembered address (and once
+  more to the group) and goes on only if the answer from that address
+  carries the light's id. After the command it asks the light for its
+  status, which confirms it heard. Commands go to the address the reply
+  came from, never to an address named inside a packet.
 - **Cloud**: `openapi.api.govee.com/router/api/v1` over HTTPS with normal
   certificate checks. Redirects are refused, so the key cannot be carried to
   another host.

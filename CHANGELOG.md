@@ -3,6 +3,23 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-govee --version` reads it from there.
 
+## 0.3.2 — 2026-12-04
+
+One fix, from the marketplace's review of 0.3.1.
+
+### Security
+
+- A LAN command went to the address a light had at the last scan, without
+  checking that the light was still there. If your router had since given
+  that address to another Govee light, the command reached the wrong one.
+  Now the address is asked which light it is before every command, and a
+  remembered address before every status reading too. Unless the expected
+  light answers from it, nothing is sent there: the command goes through
+  the cloud instead, or fails for a LAN-only light. An address that answers
+  as another light is forgotten; one that stays silent is kept, unused,
+  and asked again at the next refresh. On a quiet network the question
+  adds about a tenth of a second to a command.
+
 ## 0.3.1 — 2026-12-02
 
 Compatibility with Omarchy 4.5 / 4.6 (Qt 6.12) and the plugin marketplace's

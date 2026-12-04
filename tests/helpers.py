@@ -182,6 +182,9 @@ class FakeLanLight:
         self.scan_port, self.listen_port, self.control_port = free_port(), free_port(), free_port()
         self.commands = []
         self.answer_status = True
+        self.answer_scan = True
+        self.ignore_scans = 0  # scan requests to let go by before answering again
+        self.scans = 0
         self.extra = []  # raw packets sent after each scan reply and status answer
         self.status = {"onOff": 0, "brightness": 10, "color": {"r": 0, "g": 0, "b": 0},
                        "colorTemInKelvin": 3000}
@@ -209,6 +212,12 @@ class FakeLanLight:
             msg = json.loads(raw)["msg"]
             cmd, data = msg["cmd"], msg["data"]
             if cmd == "scan":
+                self.scans += 1
+                if self.ignore_scans > 0:
+                    self.ignore_scans -= 1
+                    continue
+                if not self.answer_scan:
+                    continue
                 self.send(ip, {"cmd": "scan", "data": {"ip": "10.9.9.9", "device": self.device_id,
                                                          "sku": self.sku}})
                 self.send_extra(ip)

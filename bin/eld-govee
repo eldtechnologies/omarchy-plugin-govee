@@ -785,11 +785,44 @@ class Lan:
         self.conflicts = conflicts
         return {k: v for k, v in found.items() if k not in conflicts}
 
+    def confirm(self, expected, timeout=0.8):
+        """Ask the addresses in {ip: device_id} who they are now.
+
+        {ip: True} where the light there names the expected id, {ip: False}
+        where it names another, and nothing for an address that stayed silent.
+        A remembered address is only a claim about the past: routers hand
+        addresses out again, so nothing is sent to one, and nothing it says is
+        believed, until this has come back True for it. Each address is asked
+        directly, and the whole network once more, since a light may answer
+        either; only what an answer's own source address says about itself
+        counts.
+        """
+        said = {}
+        for ip in expected:
+            with contextlib.suppress(GoveeError):  # an unroutable address simply stays silent
+                self._send(ip, LAN_SCAN_PORT, "scan", {"account_topic": "reserve"})
+        if not expected:
+            return said
+        with contextlib.suppress(GoveeError):
+            self._send(LAN_SCAN_ADDR, LAN_SCAN_PORT, "scan", {"account_topic": "reserve"})
+        for ip, cmd, data in self._receive(time.monotonic() + timeout):
+            if cmd != "scan" or ip not in expected:
+                continue
+            # A wrong answer is never overturned by a later right one. The
+            # wait ends as soon as every address has answered rightly.
+            said[ip] = said.get(ip, True) and norm_id(data.get("device")) == expected[ip]
+            if len(said) == len(expected) and all(said.values()):
+                break
+        return said
+
     def command(self, ip, cmd, data):
+        """Send a control. The caller has confirm()ed the address first."""
         self._send(ip, LAN_CONTROL_PORT, cmd, data)
 
     def status(self, ips, timeout=1.0):
-        """{ip: fields} for the devices that answered devStatus."""
+        """{ip: fields} for the devices that answered devStatus. The answer
+        does not say which light it is from: ask only confirm()ed or freshly
+        scanned addresses."""
         wanted = set()
         for ip in set(ips):
             with contextlib.suppress(GoveeError):  # one unroutable address is that light's miss
@@ -899,6 +932,9 @@ class DemoLan:
 
     def _by_ip(self, ip):
         return next((d[0] for d in DEMO_LIGHTS if d[3] == ip), None)
+
+    def confirm(self, expected, timeout=0.8):
+        return {ip: self._by_ip(ip) == device_id for ip, device_id in expected.items() if self._by_ip(ip)}
 
     def status(self, ips, timeout=1.0):
         world, answers = demo_world(), {}
@@ -1098,10 +1134,21 @@ def lan_ips(cache, scanned):
     miss one scan without dropping off the LAN."""
     now = time.time()
     known = {k: v for k, v in (cache.get("lan") or {}).items()
-             if isinstance(v, dict) and now - v.get("seenAt", 0) < LAN_IP_TTL}
+             if isinstance(v, dict) and isinstance(v.get("ip"), str)
+             and isinstance(v.get("seenAt"), (int, float)) and now - v["seenAt"] < LAN_IP_TTL}
     for device_id, info in scanned.items():
         known[device_id] = dict(info, seenAt=now)
     return known
+
+
+def lan_claims(entries, taken=()):
+    """{ip: device_id} for the {device_id: {"ip"}} entries whose address no
+    other entry, and nothing in `taken`, also claims. Two lights cannot both
+    be at one address, so none of the claimants is asked about it."""
+    count = {}
+    for ip in [v["ip"] for v in entries.values()] + list(taken):
+        count[ip] = count.get(ip, 0) + 1
+    return {v["ip"]: k for k, v in entries.items() if count[v["ip"]] == 1}
 
 
 def group_view(config, devices):
@@ -1198,10 +1245,23 @@ def poll(max_age=300, refresh_devices=False, scan=True):
         try:
             with Lan() as lan:
                 scanned = lan.scan()
-                # An id claimed from two addresses loses its cached one too,
-                # so an impostor cannot hold on to a real light's id.
-                ips = {k: v for k, v in lan_ips(cache, scanned).items()
-                       if (k in scanned or k in trusted) and k not in lan.conflicts}
+                recent = lan_ips(cache, scanned)
+                # A trusted light that missed this scan may keep its cached
+                # address, but only if the light at that address still says
+                # it is that light: the address may have gone to another
+                # device since. An id claimed from two addresses loses its
+                # cached one too, so an impostor cannot hold on to a real
+                # light's id, and an address a scanned light answered from
+                # is that light's.
+                cached = {k: v for k, v in recent.items()
+                          if k not in scanned and k in trusted and k not in lan.conflicts}
+                asked = lan_claims(cached, taken=[v["ip"] for v in scanned.values()])
+                said = lan.confirm(asked, timeout=0.6)
+                ips = {k: recent[k] for k in scanned}
+                ips.update({k: cached[k] for ip, k in asked.items() if said.get(ip) is True})
+                # Silent is not gone: the address is kept, unused, to be asked
+                # again next time. One that answered as another light is dropped.
+                silent = {k: cached[k] for ip, k in asked.items() if ip not in said}
                 by_ip = {v["ip"]: k for k, v in ips.items()}
                 for ip, fields in lan.status(list(by_ip)).items():
                     lan_status[by_ip[ip]] = dict(fields, via="lan")
@@ -1210,7 +1270,7 @@ def poll(max_age=300, refresh_devices=False, scan=True):
             def remember(c):
                 now = time.time()
                 c["lan"] = {k: dict(v, seenAt=now) if k in lan_status else v
-                            for k, v in ips.items() if k in lan_status or k in trusted}
+                            for k, v in {**silent, **ips}.items() if k in lan_status or k in trusted}
                 # Only a light that also answered devStatus from its own
                 # address is remembered, for a month, and at most
                 # MAX_LAN_KNOWN of them: those answering now first, then the
@@ -1230,6 +1290,8 @@ def poll(max_age=300, refresh_devices=False, scan=True):
     else:
         # No scan this time (a rename, a group edit): keep the addresses seen
         # recently, or LAN lights would drop to the cloud until the next scan.
+        # Nothing is sent to them here, and send_plan asks each who it is
+        # before it sends anything.
         reachable = {k: v for k, v in lan_ips(cache, {}).items() if k in trusted}
 
     registry = build_registry(config, cache, reachable)
@@ -1449,7 +1511,15 @@ def send_plan(plan, action, cloud, before, done):
         try:
             sent = []
             with Lan() as lan:
+                # The addresses come from the state file, so from an earlier
+                # scan. Before any control goes out, each must answer, now,
+                # as the light it is meant to be; one that is silent, or is
+                # another light, gets nothing, and its light goes to the cloud.
+                asked = lan_claims({d["id"]: d for d, _ in lan_plan})
+                said = lan.confirm(asked)
                 for device, device_value in lan_plan:
+                    if asked.get(device["ip"]) != device["id"] or said.get(device["ip"]) is not True:
+                        continue
                     try:
                         if wake and not device.get("power"):
                             lan.command(device["ip"], *lan_message("power", True))

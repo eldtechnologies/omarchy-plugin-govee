@@ -325,6 +325,73 @@ class Hostile(Sandbox):
         with open(os.path.join(self.home, "state", "eld-govee", "cache.json")) as handle:
             self.assertEqual(list(json.load(handle)["lanKnown"]), [LAN_ID])
 
+    # The address a light had at the last scan may be another device's by now.
+    OTHER_ID = "AB:AB:AB:AB:AB:AB:AB:AB"
+
+    def cache(self):
+        with open(os.path.join(self.home, "state", "eld-govee", "cache.json")) as handle:
+            return json.load(handle)
+
+    def test_a_reassigned_address_gets_no_control_and_the_cloud_takes_over(self):
+        self.setup_key()
+        self.light.device_id = self.OTHER_ID  # another light now answers at the lamp's address
+        self.cli("brightness", "Desk Lamp", "60")
+        self.assertEqual(self.light.commands, [])
+        self.assertIn((LAN_ID, "brightness", 60), self.cloud.controls)
+        self.assertEqual(self.device(LAN_ID)["via"], "cloud")
+
+    def test_a_reassigned_address_gets_no_control_from_a_lan_only_setup(self):
+        self.cli("setup-save", "--lan-only")
+        self.light.device_id = self.OTHER_ID
+        result = self.cli("on", "H6008", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.light.commands, [])
+        self.assertIs(self.device(LAN_ID)["power"], False)  # rolled back
+
+    def test_an_address_that_will_not_say_who_it_is_gets_no_control(self):
+        self.setup_key()
+        self.light.answer_scan = False  # still takes controls and answers devStatus
+        self.cli("on", "Desk Lamp")
+        self.assertEqual(self.light.commands, [])
+        self.assertIn((LAN_ID, "powerSwitch", 1), self.cloud.controls)
+
+    def test_identity_is_asked_before_every_lan_control(self):
+        self.setup_key()
+        before = self.light.scans
+        self.cli("on", "Desk Lamp")
+        self.assertGreater(self.light.scans, before)
+        self.assertEqual(self.light.commands, [("turn", {"value": 1})])
+
+    def test_a_refresh_does_not_believe_a_reassigned_address(self):
+        self.setup_key()
+        self.assertTrue(self.device(LAN_ID)["lan"])
+        self.light.device_id = self.OTHER_ID
+        self.light.status["brightness"] = 99  # the other light's reading
+        self.cli("poll", "--max-age", "0")
+        lamp = self.device(LAN_ID)
+        self.assertFalse(lamp["lan"])
+        self.assertEqual(lamp["via"], "cloud")
+        self.assertNotEqual(lamp["brightness"], 99)
+        self.assertNotIn(LAN_ID, self.cache()["lan"])  # the stale address is forgotten
+
+    def test_a_light_that_misses_a_scan_keeps_its_address_once_it_says_who_it_is(self):
+        self.setup_key()
+        self.light.ignore_scans = 2  # the two broadcast questions go unanswered
+        self.cli("poll", "--max-age", "0")
+        self.assertTrue(self.device(LAN_ID)["lan"])
+        self.cli("on", "Desk Lamp")
+        self.assertEqual(self.light.commands, [("turn", {"value": 1})])
+
+    def test_a_silent_light_keeps_its_address_unused_until_it_answers_again(self):
+        self.setup_key()
+        self.light.answer_scan = False
+        self.cli("poll", "--max-age", "0")
+        self.assertFalse(self.device(LAN_ID)["lan"])
+        self.assertIn(LAN_ID, self.cache()["lan"])
+        self.light.answer_scan = True
+        self.cli("poll", "--max-age", "0")
+        self.assertTrue(self.device(LAN_ID)["lan"])
+
     def test_forget_drops_a_lan_light(self):
         self.cli("setup-save", "--lan-only")
         self.cli("rename", LAN_ID, "Lamp")

@@ -31,7 +31,14 @@ the source before installing. In short, this plugin:
   with or without this plugin, and can pretend to be a light. The plugin
   only accepts replies from a network this machine is directly on, one
   light per address; a light claimed from two addresses is not trusted on
-  the LAN. Commands go only to the address a light replied from. It
+  the LAN. Commands go only to the address a light replied from, and
+  since addresses get handed out again, a remembered address is asked who
+  it is before every command and every status reading: unless the light
+  there answers with the expected id, nothing is sent to it and that
+  light's command goes through the cloud, or fails if it has none. An
+  address that answers as another light is forgotten. (The protocol has no
+  authentication, so this guards against a reassigned address, not against
+  a host forging a light's replies.) It
   remembers at most 128 LAN-only lights, each for a month after it last
   answered, and at most 64 more from the scan in hand (`eld-govee forget`
   drops one, `--offline` all that are gone). It needs UDP port 4002 to

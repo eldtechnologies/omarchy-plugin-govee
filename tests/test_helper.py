@@ -280,6 +280,7 @@ class Files(unittest.TestCase):
 class StubLan:
     """Stands in for the network: a scan answered from many addresses."""
     scans, answering, conflicts = [], set(), set()
+    identities, asked = {}, []  # {ip: the id the light there gives}, every confirm() question
 
     def __enter__(self):
         return self
@@ -290,6 +291,11 @@ class StubLan:
     def scan(self, timeout=0):
         self.conflicts = set(StubLan.conflicts)
         return StubLan.scans.pop(0) if StubLan.scans else {}
+
+    def confirm(self, expected, timeout=0):
+        StubLan.asked.append(dict(expected))
+        return {ip: StubLan.identities[ip] == device_id for ip, device_id in expected.items()
+                if ip in StubLan.identities}
 
     def status(self, ips, timeout=0):
         return {ip: {"online": True, "power": True} for ip in ips if ip in StubLan.answering}
@@ -302,6 +308,7 @@ class Discovery(unittest.TestCase):
         self.saved = h.Lan
         h.Lan = StubLan
         StubLan.scans, StubLan.answering, StubLan.conflicts = [], set(), set()
+        StubLan.identities, StubLan.asked = {}, []
         for path in (h.CONFIG_PATH, h.CACHE_PATH, h.STATE_PATH):
             if os.path.exists(path):
                 os.remove(path)
@@ -339,6 +346,68 @@ class Discovery(unittest.TestCase):
         state = h.poll(max_age=0)
         self.assertNotIn(lamp, self.cache()["lan"])
         self.assertFalse(next(d for d in state["devices"] if d["id"] == lamp)["lan"])
+
+    def remember(self, lights):
+        """A first poll in which every light answers the scan."""
+        StubLan.answering = {v["ip"] for v in lights.values()}
+        StubLan.scans.append(lights)
+        h.poll(max_age=0)
+
+    def lan(self, state, device_id):
+        return next(d for d in state["devices"] if d["id"] == device_id)["lan"]
+
+    def test_a_cached_address_is_used_only_while_the_light_there_confirms_it(self):
+        lamp = "AA:BB:CC:DD:EE:FF:00:11"
+        self.remember({lamp: {"ip": "192.168.1.10", "sku": "H6008"}})
+        StubLan.scans.append({})  # missed the scan, but says who it is when asked
+        StubLan.identities = {"192.168.1.10": lamp}
+        self.assertTrue(self.lan(h.poll(max_age=0), lamp))
+        self.assertEqual(StubLan.asked[-1], {"192.168.1.10": lamp})
+        StubLan.scans.append({})  # now another light has the address
+        StubLan.identities = {"192.168.1.10": "AB:AB:AB:AB:AB:AB:AB:AB"}
+        self.assertFalse(self.lan(h.poll(max_age=0), lamp))
+        self.assertNotIn(lamp, self.cache()["lan"])
+
+    def test_a_cached_address_a_scanned_light_answers_from_is_dropped_unasked(self):
+        lamp, other = "AA:BB:CC:DD:EE:FF:00:11", "AB:AB:AB:AB:AB:AB:AB:AB"
+        self.remember({lamp: {"ip": "192.168.1.10", "sku": "H6008"}})
+        StubLan.scans.append({other: {"ip": "192.168.1.10", "sku": "H6008"}})
+        StubLan.identities = {"192.168.1.10": lamp}  # even a matching answer would not count
+        state = h.poll(max_age=0)
+        self.assertFalse(self.lan(state, lamp))
+        self.assertTrue(self.lan(state, other))
+        self.assertEqual(StubLan.asked[-1], {})
+        self.assertNotIn(lamp, self.cache()["lan"])
+
+    def test_two_cached_lights_at_one_address_are_neither_believed(self):
+        one, two = "AA:BB:CC:DD:EE:FF:00:11", "AA:BB:CC:DD:EE:FF:00:22"
+        self.remember({one: {"ip": "192.168.1.10", "sku": "H6008"}, two: {"ip": "192.168.1.11", "sku": "H6008"}})
+
+        def collide(cache):
+            cache["lan"][two]["ip"] = "192.168.1.10"
+        h.update_file(h.CACHE_PATH, collide)
+        StubLan.scans.append({})
+        StubLan.identities = {"192.168.1.10": one}
+        state = h.poll(max_age=0)
+        self.assertEqual(StubLan.asked[-1], {})
+        self.assertFalse(self.lan(state, one) or self.lan(state, two))
+
+    def test_send_plan_asks_who_is_there_and_sends_nothing_to_anyone_else(self):
+        lamp = "AA:BB:CC:DD:EE:FF:00:11"
+        self.remember({lamp: {"ip": "192.168.1.10", "sku": "H6008"}})
+        sent = []
+        StubLan.command = lambda self, ip, cmd, data: sent.append((ip, cmd))
+        try:
+            for identities in ({}, {"192.168.1.10": "AB:AB:AB:AB:AB:AB:AB:AB"}):
+                StubLan.identities = identities
+                with self.assertRaises(h.GoveeError):
+                    h.apply(lamp, "power", False)
+                self.assertEqual(sent, [])
+            StubLan.identities = {"192.168.1.10": lamp}
+            h.apply(lamp, "power", False)
+            self.assertEqual(sent, [("192.168.1.10", "turn")])
+        finally:
+            del StubLan.command
 
     def test_a_time_out_mid_command_rolls_back(self):
         lamp = "AA:BB:CC:DD:EE:FF:00:11"
