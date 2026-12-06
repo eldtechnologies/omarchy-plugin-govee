@@ -39,17 +39,122 @@ Panel {
   readonly property string releaseUrl: homepage !== "" && pluginVersion !== ""
                                        ? homepage + "/releases/tag/v" + pluginVersion : ""
 
-  FileView {
-    path: root.pluginDir + "manifest.json"
-    printErrors: false
+  // Nothing from outside is taken into the shell whole. This process is
+  // shared with the bar and the lock screen, so what a file or a child
+  // process can make it allocate is capped here, before the allocation, as
+  // well as where the data is made (see MAX_STATE_BYTES and CappedOutput in
+  // bin/eld-govee).
+
+  // What a child prints, kept only up to `limit` characters. It arrives in
+  // pipe-sized pieces; once the total would pass the limit everything is
+  // dropped and `over` says so. (StdioCollector keeps all of it.)
+  component CappedText: SplitParser {
+    property int limit: 65536
+    property string text: ""
+    property bool over: false
+    splitMarker: ""
+    function reset() {
+      text = ""
+      over = false
+    }
+    onRead: function(data) {
+      if (over) return
+      if (text.length + data.length > limit) {
+        over = true
+        text = ""
+      } else {
+        text += data
+      }
+    }
+  }
+
+  // Output nobody reads. A stream without a parser is kept whole by the shell
+  // for as long as the Process lives, whatever the child prints, so every
+  // stream of every Process here has one: CappedText, or this.
+  component Discard: SplitParser {
+    splitMarker: ""
+    onRead: function(data) {}
+  }
+
+  // A file read with a hard size limit: `head` hands over at most `limit`
+  // bytes and one more, and a file that turns out larger is not parsed at
+  // all. FileView has no such cap, so it is used only to notice a change (it
+  // is told not to load). Changes are read once they settle, one read at a
+  // time.
+  component CappedFile: Item {
+    id: capped
+    property string path: ""
+    property int limit: 262144
+    property bool again: false
+    signal loaded(string text)
+    signal failed(bool tooLarge, bool missing)
+
+    function read() {
+      if (capped.path === "") return
+      if (reader.running) { capped.again = true; return }
+      readerOut.reset()
+      readerErr.reset()
+      reader.command = ["head", "-c", String(capped.limit + 1), "--", capped.path]
+      reader.running = true
+    }
+
+    onPathChanged: read()
+
+    FileView {
+      path: capped.path
+      preload: false
+      watchChanges: true
+      printErrors: false
+      onFileChanged: settle.restart()
+    }
+
+    // The helper rewrites its state a few times in one run.
+    Timer {
+      id: settle
+      interval: 120
+      onTriggered: capped.read()
+    }
+
+    Process {
+      id: reader
+      running: false
+      // In the C locale, so that what head says can be told apart below.
+      environment: ({ "LC_ALL": "C" })
+      stdout: CappedText { id: readerOut; limit: capped.limit }
+      stderr: CappedText { id: readerErr; limit: 1024 }
+      onExited: function(exitCode) {
+        // Missing only when head says the file is not there. Anything else
+        // (no permission, an I/O error, stopped by the watchdog, killed)
+        // says nothing about whether the plugin is set up.
+        var missing = exitCode === 1 && readerErr.text.indexOf("No such file or directory") >= 0
+        if (exitCode === 0 && !readerOut.over) capped.loaded(readerOut.text)
+        else capped.failed(readerOut.over, missing)
+        readerOut.reset()
+        readerErr.reset()
+        if (capped.again) {
+          capped.again = false
+          settle.restart()
+        }
+      }
+    }
+
+    Watchdog { process: reader; seconds: 10 }
+  }
+
+  CappedFile {
     // An update rewrites the manifest under a running shell.
-    watchChanges: true
-    onFileChanged: reload()
-    onLoaded: {
+    path: root.pluginDir + "manifest.json"
+    limit: 65536
+    onLoaded: function(text) {
       try {
-        var manifest = JSON.parse(text())
-        root.pluginVersion = manifest.version || ""
-        root.homepage = String(manifest.homepage || "").replace(/\/+$/, "")
+        var manifest = JSON.parse(text)
+        var version = String(manifest.version || "")
+        var homepage = String(manifest.homepage || "").replace(/\/+$/, "")
+        // Only ever a plain version and an https page: the two make the
+        // release link the footer opens.
+        root.pluginVersion = /^[0-9A-Za-z.+-]{1,64}$/.test(version) ? version : ""
+        root.homepage = /^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._~\/-]*)?$/.test(homepage) && homepage.length <= 256
+          ? homepage : ""
       } catch (error) { }
     }
   }
@@ -120,34 +225,174 @@ Panel {
     if (!configured) return "Govee — not set up yet"
     if (visibleDevices.length === 0) return "Govee — no lights found"
     var lines = [onCount + " of " + visibleDevices.length + " on"]
-    for (var i = 0; i < visibleDevices.length; i++) {
+    var shown = Math.min(visibleDevices.length, 12)  // the tooltip is the bar's, and must fit a screen
+    for (var i = 0; i < shown; i++) {
       var d = visibleDevices[i]
-      lines.push((d.online === false ? "! " : d.power ? "● " : "○ ") + d.name
+      lines.push((d.online === false ? "! " : d.power ? "● " : "○ ") + d.name.slice(0, 40)
                  + (d.online === false ? " offline"
                     : d.power && typeof d.brightness === "number" ? "  " + d.brightness + "%" : ""))
     }
+    if (visibleDevices.length > shown) lines.push("+ " + (visibleDevices.length - shown) + " more")
     return lines.join("\n")
   }
 
-  function applyState(text) {
-    if (!text || text.trim() === "") return
-    try {
-      root.state = JSON.parse(text)
-      if (!cmdProcess.running && root.queue.length === 0) {
-        root.overrides = ({})
-        root.followOverrides = ({})
-      }
-    } catch (error) { }
+  // The limits the panel itself puts on what it shows, whatever the state
+  // file holds: the helper keeps to tighter ones (256 cloud lights, 128
+  // remembered and 64 scanned LAN lights, 64 groups, names of 60 characters).
+  readonly property int maxDevices: 512
+  readonly property int maxGroups: 64
+  readonly property int maxMembers: 512
+  readonly property int maxText: 80
+  readonly property int maxMessage: 300
+
+  function clip(value, length) {
+    return typeof value === "string" ? value.slice(0, length) : ""
   }
 
-  FileView {
+  function plainObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+  }
+
+  // A whole number within [low, high], or null.
+  function wholeNumber(value, low, high) {
+    return typeof value === "number" && Math.floor(value) === value && value >= low && value <= high ? value : null
+  }
+
+  // [low, high] of two whole numbers in range and in order, or the fallback.
+  function span(value, low, high, fallback) {
+    return Array.isArray(value) && value.length === 2 && wholeNumber(value[0], low, high) !== null
+      && wholeNumber(value[1], low, high) !== null && value[0] < value[1] ? [value[0], value[1]] : fallback
+  }
+
+  function flags(value) {
+    var given = plainObject(value) ? value : ({})
+    return { power: given.power === true, brightness: given.brightness === true, color: given.color === true,
+             temp: given.temp === true, scenes: given.scenes === true }
+  }
+
+  // Parsed state, cut to those limits and to the shapes the panel reads.
+  function bounded(state) {
+    if (!plainObject(state)) return ({})
+    var devices = []
+    var list = Array.isArray(state.devices) ? state.devices : []
+    for (var i = 0; i < list.length && devices.length < root.maxDevices; i++) {
+      var d = list[i]
+      if (!plainObject(d) || !root.isId(d.id)) continue
+      // Only these fields, each of the type and range the panel uses it as.
+      devices.push({
+        id: d.id,
+        name: root.clip(d.name, root.maxText) || d.id,
+        sku: root.clip(d.sku, 24),
+        kind: d.kind === "plug" ? "plug" : "light",
+        cloud: d.cloud === true,
+        lan: d.lan === true,
+        hidden: d.hidden === true,
+        followsTheme: d.followsTheme === true,
+        online: d.online === false ? false : true,
+        power: d.power === true ? true : d.power === false ? false : null,
+        brightness: root.wholeNumber(d.brightness, 0, 100),
+        mode: ["color", "temp", "scene"].indexOf(d.mode) >= 0 ? d.mode : "",
+        color: typeof d.color === "string" && /^#[0-9a-fA-F]{6}$/.test(d.color) ? d.color : null,
+        colorTemp: root.wholeNumber(d.colorTemp, 1000, 20000),
+        tempRange: root.span(d.tempRange, 1000, 20000, [2000, 9000]),
+        supports: root.flags(d.supports)
+      })
+    }
+    state.devices = devices
+    var groups = []
+    list = Array.isArray(state.groups) ? state.groups : []
+    for (var g = 0; g < list.length && groups.length < root.maxGroups; g++) {
+      var group = list[g]
+      if (!plainObject(group) || typeof group.name !== "string" || group.name === ""
+          || group.name.length > root.maxText) continue
+      groups.push({
+        name: group.name,
+        members: (Array.isArray(group.members) ? group.members : [])
+          .filter(function(m) { return root.isId(m) }).slice(0, root.maxMembers),
+        power: group.power === true,
+        onCount: root.wholeNumber(group.onCount, 0, root.maxMembers) || 0,
+        brightness: root.wholeNumber(group.brightness, 0, 100),
+        followsTheme: group.followsTheme === true,
+        supports: root.flags(group.supports)
+      })
+    }
+    state.groups = groups
+    state.error = plainObject(state.error) && typeof state.error.message === "string"
+      ? { message: root.clip(state.error.message, root.maxMessage) } : null
+    state.cloudError = root.clip(state.cloudError, root.maxMessage)
+    state.lanError = root.clip(state.lanError, root.maxMessage)
+    // The one text the panel copies to the clipboard. The helper builds it
+    // from this computer's own subnet; what is accepted here is that one
+    // sentence, for the port lights answer on and no other, and for a subnet
+    // rather than everywhere.
+    state.lanHint = typeof state.lanHint === "string"
+      && /^sudo ufw allow from [0-9]{1,3}(\.[0-9]{1,3}){3}\/(8|9|[12][0-9]|3[0-2]) to any port 4002 proto udp comment 'Govee LAN'$/
+      .test(state.lanHint) ? state.lanHint : ""
+    state.theme = plainObject(state.theme) && typeof state.theme.color === "string"
+      && /^#[0-9a-fA-F]{6}$/.test(state.theme.color)
+      ? { color: state.theme.color } : null
+    var usage = plainObject(state.usage) ? state.usage : ({})
+    var today = root.wholeNumber(usage.today, 0, 1000000000), limit = root.wholeNumber(usage.limit, 1, 1000000000)
+    return {
+      configured: state.configured === true,
+      cloud: state.cloud === true,
+      demo: state.demo === true,
+      devices: devices,
+      groups: groups,
+      error: state.error,
+      cloudError: state.cloudError,
+      lanError: state.lanError,
+      lanHint: state.lanHint,
+      theme: state.theme,
+      usage: today !== null && limit !== null ? { today: today, limit: limit } : null
+    }
+  }
+
+  // What a row shows for an index that has just gone away.
+  readonly property var blank: ({ id: "", name: "", sku: "", members: [], supports: {}, tempRange: [2000, 9000],
+                                  power: false, online: true, brightness: null, colorTemp: null, mode: "" })
+
+  property string stateText: ""
+
+  function applyState(text) {
+    if (!text || text.trim() === "") return
+    // The same bytes as last time change nothing: no new lists, no rows rebuilt.
+    if (text !== root.stateText) {
+      try {
+        root.state = root.bounded(JSON.parse(text))
+        root.stateText = text
+      } catch (error) {
+        return
+      }
+    }
+    if (!cmdProcess.running && root.queue.length === 0) {
+      root.overrides = ({})
+      root.followOverrides = ({})
+    }
+  }
+
+  // state.json, at most stateLimit bytes of it (see CappedFile). The helper
+  // keeps it far smaller: it lists at most 64 + 128 LAN lights and what the
+  // account holds, a few hundred bytes each.
+  readonly property int stateLimit: 1048576
+
+  CappedFile {
     id: stateFile
     path: root.statePath
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.applyState(text())
-    onLoadFailed: root.state = ({})
+    limit: root.stateLimit
+    onLoaded: function(text) { root.applyState(text) }
+    onFailed: function(tooLarge, missing) {
+      // No file yet means not set up. A file past the limit is not read, and
+      // a read that did not finish says nothing: in both cases the lights
+      // last seen stay on screen rather than a setup form.
+      if (missing && !tooLarge) {
+        root.state = ({})
+        root.stateText = ""
+      } else if (tooLarge) {
+        root.flash = "The state file is too large to read"
+        flashTimer.restart()
+      }
+    }
   }
 
   // ---- commands ------------------------------------------------------
@@ -159,6 +404,21 @@ Panel {
                                        "brightness": "brightness", "color": "look",
                                        "temp": "look", "scene": "look" })
 
+  // Whether `count` more commands fit in the queue; says so when they do not.
+  // Asked before an action that takes several, so it is done whole or not at
+  // all, and before anything is changed on screen.
+  function room(count, replaced) {
+    if (root.queue.length - (replaced || 0) + count <= 32) return true
+    root.flash = "Too many commands waiting"
+    flashTimer.restart()
+    return false
+  }
+
+  // A device id as the helper writes it: pairs of hex digits and colons.
+  function isId(value) {
+    return typeof value === "string" && /^[0-9A-F]{2}(:[0-9A-F]{2}){5,7}$/.test(value)
+  }
+
   function run(args) {
     var kind = root.coalescing[args[0]]
     var next = root.queue
@@ -167,9 +427,25 @@ Panel {
         return !(root.coalescing[other[0]] === kind && other[1] === args[1])
       })
     }
+    // Clicks are the only source, and most replace one another; still, the
+    // queue has an end.
+    if (next.length >= 32) {
+      root.flash = "Too many commands waiting"
+      flashTimer.restart()
+      return
+    }
     next.push(args)
     root.queue = next
     pump()
+  }
+
+  // What the panel means by a target, said outright so the helper never has
+  // to guess from a name: "all", "group:<name>" or "id:<device id>".
+  function targetArg(target) {
+    if (target === "all") return "all"
+    for (var g = 0; g < root.groups.length; g++)
+      if (root.groups[g].name === target) return "group:" + target
+    return "id:" + target
   }
 
   // "--" before names and targets: a light or group called "-h" is a name,
@@ -179,24 +455,36 @@ Panel {
     return args.length > split ? args.slice(0, split).concat(["--"], args.slice(split)) : args
   }
 
+  // A command line can be read by every local user for as long as the
+  // process runs, and the panel's commands carry the names of lights, groups
+  // and scenes. So the helper is started with one fixed argument and gets the
+  // real ones as a line of JSON on stdin (the API key travels the same way).
   function pump() {
     if (cmdProcess.running || root.queue.length === 0) return
-    cmdProcess.command = [root.cli].concat(helperArgs(root.queue[0]))
+    cmdProcess.live = true
+    cmdProcess.args = helperArgs(root.queue[0])
+    cmdProcess.command = [root.cli, "--args-stdin"]
     root.queue = root.queue.slice(1)
+    cmdErr.reset()
     cmdProcess.running = true
     cmdWatchdog.restart()  // each queued command gets its own time
   }
 
   function helperError(text, fallback) {
     var message = String(text || "").trim().replace(/^eld-govee: /, "")
-    return message !== "" ? message.split("\n")[0] : fallback
+    return message !== "" ? message.split("\n")[0].slice(0, root.maxMessage) : fallback
   }
 
   Process {
     id: cmdProcess
-    running: false
-    stderr: StdioCollector { id: cmdErr }
-    onExited: function(exitCode) {
+    property var args: []
+    // True from the start of a run until its exit has been handled. A run
+    // that could not be started reports no exit, only that it is not
+    // running: that is caught below, so the queue behind it still moves.
+    property bool live: false
+    function ended(exitCode) {
+      if (!live) return
+      live = false
       // Errors from the network land in state.json; this catches the rest
       // (an unsupported action, say) without showing either twice.
       if (exitCode !== 0) {
@@ -209,11 +497,19 @@ Panel {
       if (root.queue.length === 0) {
         root.overrides = ({})
         root.followOverrides = ({})
-        stateFile.reload()
+        stateFile.read()
       }
       // Start the next one once this exit has fully settled.
       Qt.callLater(root.pump)
     }
+    onRunningChanged: if (!running) Qt.callLater(function() { if (!cmdProcess.running) cmdProcess.ended(1) })
+    running: false
+    stdinEnabled: true
+    onStarted: write(JSON.stringify(args) + "\n")
+    stdout: Discard {}
+    // The helper prints one short line on failure; see CappedText.
+    stderr: CappedText { id: cmdErr; limit: 4096 }
+    onExited: function(exitCode) { ended(exitCode) }
   }
 
   Timer {
@@ -240,7 +536,7 @@ Panel {
 
   function setPower(target, on) {
     override(target, { power: on })
-    run([on ? "on" : "off", target])
+    run([on ? "on" : "off", targetArg(target)])
   }
 
   function toggleLight(target) {
@@ -251,7 +547,7 @@ Panel {
   function setBrightness(target, level) {
     level = Math.max(1, Math.min(100, Math.round(level)))
     override(target, { brightness: level, power: true })
-    run(["brightness", target, String(level)])
+    run(["brightness", targetArg(target), String(level)])
   }
 
   function nudgeBrightness(target, delta) {
@@ -263,41 +559,42 @@ Panel {
 
   function setColor(target, hex) {
     override(target, { color: hex, mode: "color", power: true })
-    run(["color", target, hex])
+    run(["color", targetArg(target), hex])
   }
 
   function follows(target, stored) {
-    return target in root.followOverrides ? root.followOverrides[target] : stored === true
+    var key = "t:" + target  // prefixed: a group may be called "constructor"
+    return root.followOverrides[key] !== undefined ? root.followOverrides[key] : stored === true
   }
 
   // The helper installs or removes the Omarchy theme-set hook, and recolours
   // the lights that are on.
   function setFollow(target, follow) {
     var next = Object.assign({}, root.followOverrides)
-    next[target] = follow
+    next["t:" + target] = follow
     root.followOverrides = next
-    run(["theme", follow ? "follow" : "unfollow", target])
+    run(["theme", follow ? "follow" : "unfollow", targetArg(target)])
   }
 
   function setTemp(target, kelvin) {
     kelvin = Math.round(kelvin / 100) * 100
     override(target, { colorTemp: kelvin, mode: "temp", power: true })
-    run(["temp", target, String(kelvin)])
+    run(["temp", targetArg(target), String(kelvin)])
   }
 
   // An empty name goes back to the Govee (or model) name.
   function renameLight(device, field) {
-    var name = field.text.trim()
+    var name = field.text.trim().slice(0, 40)
     if (name !== device.name) {
       if (name !== "") override(device.id, { name: name })
-      run(["rename", device.id, name])
+      run(["rename", "id:" + device.id, name])
     }
     keyCatcher.forceActiveFocus()
   }
 
   function setScene(target, name) {
     override(target, { mode: "scene", power: true })
-    run(["scene", target, name])
+    run(["scene", targetArg(target), name])
   }
 
   // Lights that are on, for the bar's scroll wheel.
@@ -305,11 +602,25 @@ Panel {
     var lit = root.visibleDevices.filter(function(d) {
       return d.power === true && d.online !== false && d.supports && d.supports.brightness
     })
+    // All of them or none. Steps still waiting for the same lights are
+    // replaced by these (see run), so they do not count against the room.
+    var targets = {}
+    for (var t = 0; t < lit.length; t++) targets["id:" + lit[t].id] = true
+    var replaced = root.queue.filter(function(c) { return c[0] === "brightness" && targets[c[1]] === true }).length
+    if (!root.room(lit.length, replaced)) return
     for (var i = 0; i < lit.length; i++) nudgeBrightness(lit[i].id, delta)
   }
 
+  property real lastForcedPoll: 0
+
   function reloadState(maxAge) {
     if (pollProcess.running) return
+    // "Now" (a key, a click, an IPC call) is honoured at most every two
+    // seconds: each costs a scan, and a cloud request per cloud light.
+    if (maxAge === 0) {
+      if (Date.now() - root.lastForcedPoll < 2000) return
+      root.lastForcedPoll = Date.now()
+    }
     pollProcess.command = [root.cli, "poll", "--max-age", String(maxAge === undefined ? 60 : maxAge)]
     pollProcess.running = true
   }
@@ -317,7 +628,9 @@ Panel {
   Process {
     id: pollProcess
     running: false
-    onExited: stateFile.reload()
+    stdout: Discard {}
+    stderr: Discard {}
+    onExited: stateFile.read()
   }
 
   // A helper that hangs (a dead network, a server that never finishes) must
@@ -348,29 +661,61 @@ Panel {
   property var sceneLists: ({})
   property string sceneLoading: ""
 
+  // Scene lists by target, under a prefixed key (a group may be called
+  // "constructor"); undefined until loaded.
+  function scenesFor(target) {
+    return root.sceneLists["s:" + target]
+  }
+
   function loadScenes(target) {
-    if (root.sceneLists[target] !== undefined || sceneProcess.running) return
+    if (root.scenesFor(target) !== undefined || sceneProcess.running) return
     root.sceneLoading = target
     sceneProcess.target = target
-    sceneProcess.command = [root.cli, "scenes", "--json", "--", target]
+    sceneProcess.args = ["scenes", "--json", "--", root.targetArg(target)]
+    sceneProcess.command = [root.cli, "--args-stdin"]
+    sceneOut.reset()
+    sceneErr.reset()
     sceneProcess.running = true
   }
 
   Process {
     id: sceneProcess
     property string target: ""
+    property var args: []
     running: false
-    stdout: StdioCollector { id: sceneOut }
-    stderr: StdioCollector { id: sceneErr }
+    stdinEnabled: true
+    onStarted: write(JSON.stringify(args) + "\n")
+    // At most 500 scenes of 60 characters from the helper, fresh or from its
+    // cache, \u-escaped (twelve characters each at worst, about 380,000 in
+    // all), so output arriving in pieces never splits a character; see
+    // CappedText.
+    stdout: CappedText { id: sceneOut; limit: 524288 }
+    stderr: CappedText { id: sceneErr; limit: 4096 }
+    // A run that could not be started reports no exit (see cmdProcess).
+    onRunningChanged: if (!running) Qt.callLater(function() {
+      if (!sceneProcess.running && root.sceneLoading !== "") root.sceneLoading = ""
+    })
     onExited: function(exitCode) {
-      var next = Object.assign({}, root.sceneLists)
+      // Lists for at most 64 targets are kept; past that all are let go and
+      // loaded again when asked for.
+      var next = Object.keys(root.sceneLists).length < 64 ? Object.assign({}, root.sceneLists) : ({})
+      var scenes = []
+      var failed = exitCode !== 0 || sceneOut.over
       try {
-        next[target] = exitCode === 0 ? JSON.parse(sceneOut.text).map(function(s) {
-          return { value: s.name, label: s.name + (s.kind === "diy" ? "  (DIY)" : s.kind === "snapshot" ? "  (snapshot)" : "") }
-        }) : []
+        var listed = !failed ? JSON.parse(sceneOut.text) : []
+        for (var i = 0; Array.isArray(listed) && i < listed.length && scenes.length < 500; i++) {
+          var s = listed[i]
+          if (!root.plainObject(s) || typeof s.name !== "string" || s.name === "") continue
+          var name = s.name.slice(0, root.maxText)
+          scenes.push({ value: name, label: name + (s.kind === "diy" ? "  (DIY)" : s.kind === "snapshot" ? "  (snapshot)" : "") })
+        }
       } catch (error) {
-        next[target] = []
+        scenes = []
+        failed = true
       }
+      // A load that failed is not remembered as "no scenes": the next time
+      // the list is opened it is asked for again.
+      if (!failed) next["s:" + target] = scenes
       root.sceneLists = next
       root.sceneLoading = ""
       if (exitCode !== 0) {
@@ -426,11 +771,15 @@ Panel {
   }
 
   function saveGroup() {
-    var name = groupNameField.text.trim()
-    if (name === "" || root.editorMembers.length === 0) return
-    if (root.editingName !== "" && root.editingName.toLowerCase() !== name.toLowerCase())
-      run(["group", "remove", root.editingName])
-    run(["group", "set", name].concat(root.editorMembers))
+    var name = groupNameField.text.trim().slice(0, 40)
+    // Members go as explicit ids, like every other target (see targetArg).
+    var members = root.editorMembers.filter(root.isId).map(function(id) { return "id:" + id })
+    if (name === "" || members.length === 0) return
+    var renamed = root.editingName !== "" && root.editingName.toLowerCase() !== name.toLowerCase()
+    // Both commands of a rename or neither: never the removal alone.
+    if (!root.room(renamed ? 2 : 1)) return
+    if (renamed) run(["group", "remove", root.editingName])
+    run(["group", "set", name].concat(members))
     root.closeEditor()
   }
 
@@ -446,10 +795,24 @@ Panel {
   property string setupDone: ""
   property bool changingKey: false
   readonly property bool settingUp: !root.configured || root.changingKey
+  // The form can also go away from outside (the key set in a terminal): the
+  // key field is emptied then as well.
+  onSettingUpChanged: if (!settingUp) keyField.text = ""
+
+  // A text field is writable only while its form is on screen and it has
+  // the keyboard or the pointer. Qt before 6.12.1 has every writable text
+  // field read the whole clipboard, synchronously, each time the clipboard
+  // changes (QTBUG-149610), and this panel lives as long as the shell: a
+  // huge or stalled selection in another app must not reach fields nobody
+  // is using. (Hover counts so that a click lands where it was aimed: Qt
+  // moves the cursor to the end when a field becomes writable.)
+  function fieldWritable(field, shown) {
+    return root.opened && shown && (field.activeFocus || field.hovered)
+  }
 
   function connect(lanOnly) {
     if (setupSave.running) return
-    var key = keyField.text.trim()
+    var key = keyField.text.trim().slice(0, 128)
     if (!lanOnly && key === "") {
       root.setupError = "Paste the API key, or choose LAN only"
       return
@@ -459,6 +822,8 @@ Panel {
     setupSave.secret = lanOnly ? "" : key
     keyField.text = ""
     setupSave.command = lanOnly ? [root.cli, "setup-save", "--lan-only"] : [root.cli, "setup-save"]
+    saveOut.reset()
+    saveErr.reset()
     setupSave.running = true
   }
 
@@ -469,8 +834,8 @@ Panel {
     property string secret: ""
     running: false
     stdinEnabled: true
-    stdout: StdioCollector { id: saveOut }
-    stderr: StdioCollector { id: saveErr }
+    stdout: CappedText { id: saveOut; limit: 4096 }
+    stderr: CappedText { id: saveErr; limit: 4096 }
     onStarted: {
       write(secret + "\n")
       secret = ""
@@ -488,7 +853,8 @@ Panel {
       }
       try {
         var result = JSON.parse(saveOut.text)
-        root.setupDone = result.devices + (result.devices === 1 ? " light" : " lights") + " found"
+        var count = root.wholeNumber(result.devices, 0, 100000) || 0
+        root.setupDone = count + (count === 1 ? " light" : " lights") + " found"
           + (result.keyStore === "keyring" ? " · key stored in your keyring"
              : result.keyStore === "file" ? " · key stored in your config file" : " · LAN only")
       } catch (error) {
@@ -496,7 +862,7 @@ Panel {
       }
       setupDoneTimer.restart()
       root.changingKey = false
-      stateFile.reload()
+      stateFile.read()
     }
   }
 
@@ -582,13 +948,58 @@ Panel {
     onClicked: if (enabled) triggered()
   }
 
+  // A child is asked to stop when its time is up, and killed eight seconds
+  // later if it is still there, so one that ignores the request cannot hold
+  // the queue behind it. Eight, because the helper allows itself six to roll
+  // back once told to stop (LEAVE_GRACE in bin/eld-govee), and its own run
+  // limits (RUN_LIMITS there) are below the times given here, so its rollback
+  // normally comes first. The kill is for the run that was asked to stop and
+  // no other: it is called off the moment that run ends.
   component Watchdog: Timer {
+    id: watchdog
     property var process: null
     property int seconds: 60
+    property Timer kill: Timer {
+      interval: 8000
+      onTriggered: if (watchdog.process && watchdog.process.running) watchdog.process.signal(9)
+    }
+    property Connections ended: Connections {
+      target: watchdog.process
+      function onRunningChanged() { if (!watchdog.process.running) watchdog.kill.stop() }
+    }
     interval: seconds * 1000
     running: process !== null && process.running
-    onTriggered: if (process) process.running = false
+    onTriggered: {
+      if (!process) return
+      process.running = false
+      kill.restart()
+    }
   }
+
+  // Text to the clipboard on wl-copy's stdin, not its command line, which
+  // stays readable by other users for as long as it holds the clipboard.
+  function copyText(text) {
+    if (copyProcess.running || text === "") return
+    copyProcess.text = text.slice(0, 1024)
+    copyProcess.stdinEnabled = true
+    copyProcess.running = true
+  }
+
+  Process {
+    id: copyProcess
+    property string text: ""
+    command: ["wl-copy"]
+    running: false
+    stdinEnabled: true
+    stdout: Discard {}
+    stderr: Discard {}
+    onStarted: {
+      write(text)
+      stdinEnabled = false  // end of input
+    }
+  }
+
+  Watchdog { process: copyProcess; seconds: 10 }
 
   component Caption: Text {
     textFormat: Text.PlainText
@@ -734,10 +1145,10 @@ Panel {
       width: parent.width
       showLabel: false
       triggerLabel: root.sceneLoading === look.target ? "Loading scenes…"
-                    : (root.sceneLists[look.target] || []).length ? "Scene…" : "No scenes"
+                    : (root.scenesFor(look.target) || []).length ? "Scene…" : "No scenes"
       placeholderText: "Search scenes..."
       fontFamily: root.fontFamily
-      options: root.sceneLists[look.target] || []
+      options: root.scenesFor(look.target) || []
       onChanged: function(value) { if (value !== "") root.setScene(look.target, value) }
     }
 
@@ -1109,7 +1520,7 @@ Panel {
                 ActionButton {
                   label: "Copy command"
                   outlined: true
-                  onTriggered: Quickshell.execDetached(["wl-copy", "--", root.state.lanHint || ""])
+                  onTriggered: root.copyText(root.state.lanHint || "")
                 }
                 Caption {
                   width: parent.width
@@ -1154,6 +1565,8 @@ Panel {
                 }
                 TextField {
                   id: keyField
+                  readOnly: !root.fieldWritable(this, root.settingUp)
+                  maximumLength: 128  // the longest key the helper accepts
                   width: parent.width
                   password: true
                   placeholderText: "API key (paste with Super+V)"
@@ -1162,6 +1575,7 @@ Panel {
                   font.pixelSize: Style.font.body
                   onAccepted: root.connect(false)
                   Keys.onEscapePressed: {
+                    text = ""  // the key never outlives the form
                     if (root.changingKey) root.changingKey = false
                     else root.close()
                   }
@@ -1227,6 +1641,8 @@ Panel {
                 }
                 TextField {
                   id: groupNameField
+                  readOnly: !root.fieldWritable(this, root.editing)
+                  maximumLength: 40
                   width: parent.width
                   placeholderText: "Name, e.g. Office"
                   foreground: root.foreground
@@ -1236,9 +1652,14 @@ Panel {
                   Keys.onEscapePressed: root.closeEditor()
                 }
                 Repeater {
-                  model: root.allDevices
+                  // Rows exist only while they can be seen: a closed panel
+                  // holds no per-light items and rebuilds none.
+                  // By count, not by list: a refresh then updates the rows in
+                  // place instead of destroying and rebuilding every one.
+                  model: root.opened && root.editing ? root.allDevices.length : 0
                   Item {
-                    required property var modelData
+                    required property int index
+                    readonly property var modelData: root.allDevices[index] || root.blank
                     width: editorColumn.width
                     height: memberSwitch.implicitHeight
                     Text {
@@ -1302,12 +1723,12 @@ Panel {
             }
 
             Repeater {
-              model: root.configured && !root.settingUp && !root.editing ? root.groups : []
+              model: root.opened && root.configured && !root.settingUp && !root.editing ? root.groups.length : 0
 
               LightRow {
                 id: groupRow
-                required property var modelData
                 required property int index
+                readonly property var modelData: root.groups[index] || root.blank
                 key: "g:" + modelData.name
                 target: modelData.name
                 title: modelData.name
@@ -1322,11 +1743,17 @@ Panel {
                 expandable: true
                 isExpanded: root.expanded === key
 
-                LookControls {
+                // Built only for the row that is open: swatches, sliders and
+                // the scene list for every row would be most of the panel.
+                Loader {
                   width: parent.width
-                  target: groupRow.target
-                  supports: groupRow.modelData.supports
-                  follows: groupRow.modelData.followsTheme === true
+                  active: groupRow.isExpanded
+                  sourceComponent: LookControls {
+                    width: parent ? parent.width : 0
+                    target: groupRow.target
+                    supports: groupRow.modelData.supports
+                    follows: groupRow.modelData.followsTheme === true
+                  }
                 }
                 ActionButton {
                   label: "Edit group"
@@ -1345,12 +1772,12 @@ Panel {
             }
 
             Repeater {
-              model: root.configured && !root.settingUp && !root.editing ? root.devices : []
+              model: root.opened && root.configured && !root.settingUp && !root.editing ? root.devices.length : 0
 
               LightRow {
                 id: deviceRow
-                required property var modelData
                 required property int index
+                readonly property var modelData: root.devices[index] || root.blank
                 key: "d:" + modelData.id
                 target: modelData.id
                 title: modelData.name
@@ -1364,13 +1791,17 @@ Panel {
                 expandable: true
                 isExpanded: root.expanded === key
 
-                LookControls {
+                Loader {
                   width: parent.width
-                  target: deviceRow.target
-                  supports: deviceRow.modelData.supports
-                  tempRange: deviceRow.modelData.tempRange || [2000, 9000]
-                  colorTemp: deviceRow.modelData.mode === "temp" ? (deviceRow.modelData.colorTemp || 0) : 0
-                  follows: deviceRow.modelData.followsTheme === true
+                  active: deviceRow.isExpanded
+                  sourceComponent: LookControls {
+                    width: parent ? parent.width : 0
+                    target: deviceRow.target
+                    supports: deviceRow.modelData.supports
+                    tempRange: deviceRow.modelData.tempRange || [2000, 9000]
+                    colorTemp: deviceRow.modelData.mode === "temp" ? (deviceRow.modelData.colorTemp || 0) : 0
+                    follows: deviceRow.modelData.followsTheme === true
+                  }
                 }
                 // LAN-only lights only know their model number; let them
                 // have a real name. Enter or Save stores it, Esc puts it back.
@@ -1386,9 +1817,15 @@ Panel {
                   }
                   TextField {
                     id: nameField
+                    readOnly: !root.fieldWritable(this, deviceRow.isExpanded)
+                    maximumLength: 40
                     width: parent.width - nameLabel.width - saveName.width - parent.spacing * 2
                     anchors.verticalCenter: parent.verticalCenter
-                    text: deviceRow.modelData.name
+                    // The row now lives across refreshes: a new reading must
+                    // not overwrite a name that is being typed.
+                    property string storedName: deviceRow.modelData.name
+                    onStoredNameChanged: if (!activeFocus) text = storedName
+                    Component.onCompleted: text = storedName
                     placeholderText: "e.g. Floor lamp"
                     foreground: root.foreground
                     font.family: root.fontFamily
@@ -1413,7 +1850,7 @@ Panel {
                   ActionButton {
                     label: deviceRow.modelData.hidden ? "Unhide" : "Hide"
                     outlined: true
-                    onTriggered: root.run([deviceRow.modelData.hidden ? "unhide" : "hide", deviceRow.target])
+                    onTriggered: root.run([deviceRow.modelData.hidden ? "unhide" : "hide", "id:" + deviceRow.target])
                   }
                   // A LAN-only light that is gone, or was never real. A second
                   // click confirms: a light that is only unplugged comes back.
@@ -1424,7 +1861,7 @@ Panel {
                     onTriggered: {
                       if (root.confirmForget === deviceRow.target) {
                         root.confirmForget = ""
-                        root.run(["forget", deviceRow.target])
+                        root.run(["forget", "id:" + deviceRow.target])
                       } else {
                         root.confirmForget = deviceRow.target
                         forgetTimer.restart()

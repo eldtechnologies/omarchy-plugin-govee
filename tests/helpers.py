@@ -86,6 +86,8 @@ class FakeCloud:
     def __init__(self):
         self.controls = []
         self.requests = []
+        self.hang = threading.Event()  # set: a control request is accepted and never answered
+        self.release = threading.Event()
         self.devices = [
             {"sku": "H6008", "device": LAN_ID, "deviceName": "Desk Lamp",
              "type": "devices.types.light", "capabilities": LIGHT_CAPS},
@@ -150,6 +152,9 @@ class FakeCloud:
                                      "payload": {"sku": payload["sku"], "device": device,
                                                  "capabilities": caps}})
                 elif self.path == "/device/control":
+                    if fake.hang.is_set():
+                        fake.release.wait(30)
+                        return
                     capability = payload["capability"]
                     fake.controls.append((device, capability["instance"], capability["value"]))
                     fake.state.setdefault(device, {})[capability["instance"]] = capability["value"]
@@ -170,6 +175,7 @@ class FakeCloud:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
+        self.release.set()
         self.server.shutdown()
         self.server.server_close()
 

@@ -3,6 +3,87 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-govee --version` reads it from there.
 
+## 0.3.3 — 2026-12-06
+
+Fixes from the marketplace's review of 0.3.2, and from a full review of the
+plugin done before this release. None of them is known to have been used
+against anyone.
+
+### Security
+
+- **Nothing is sent to an address that is not on your network.** The
+  question added in 0.3.2 ("which light are you?") went to a remembered
+  address without checking that the address belongs to a network the
+  computer is on now. Every packet to a single light is now checked first,
+  and the kernel is told to send it one hop only, without routing. If the
+  computer's networks cannot be read, nothing is sent on the LAN, discovery
+  included, and the panel says so; there is no longer a guess at "private
+  addresses". The computer's own addresses are never taken for a light,
+  and an address that claims to be two lights is believed for neither.
+- **A run that runs out of time ends, and takes the change back.**
+  Error answers from the cloud are read under the same size and time limit
+  as normal ones. Each request has one limit covering every phase, not a
+  timeout per read. Requests in flight are never waited for when the
+  deadline or a stop arrives, a second stop cannot cut the rollback short,
+  the deadline can no longer be mistaken for an ordinary error and carried
+  past, waiting for another run's lock has a limit, and a light the cloud
+  had already confirmed is not rolled back with the ones still out. The
+  panel gives a stopped helper eight seconds before killing it, more than
+  the six the helper allows itself. No new request is started once a run
+  is leaving; a cloud command already on its way may still take effect at
+  Govee, and the next reading shows it. A refresh starts no new cloud
+  request after 20 seconds, after one has timed out, or when one more could
+  not finish inside the run's limit, and keeps a few seconds to record what
+  it did learn.
+- **The panel reads the state file with a size limit** (1 MiB) instead of
+  loading it whole, keeps a fixed amount of, or throws away, every output
+  stream of every program it starts, and checks the type, range, count and
+  length of each field it shows. The helper keeps the file
+  under that size and cuts its own output off. Rows for lights exist only
+  while the panel is open and are updated in place on a refresh, and a
+  row's colour, temperature and scene controls are built only while it is
+  expanded.
+- **Names are kept off command lines.** The panel passes its commands,
+  with their light, group and scene names, to the helper on stdin; the Copy
+  button passes its text to `wl-copy` on stdin; `--notify` shows a fixed
+  sentence. The panel also tells the helper exactly which light or group it
+  means, group members included, so a command for a group that was just removed cannot land on a
+  light with a similar name. A group can no longer be called `all`, be
+  named like a light's id, or start with `id:` or `group:`.
+- TLS 1.2 or newer with certificate and host name checks is now set by the
+  helper itself. A stored key that is not the shape of a key is refused,
+  and unexpected errors no longer print text that could contain it.
+- Only a checked summary of the cloud's device list is stored, at most 256
+  devices; settings and cache files are read with a size limit and their
+  lists are counted; scene lists are kept for at most 32 lights, and the
+  stored parts have byte limits that sum to less than the file's own. The
+  helper checks the devices in its state file again wherever it uses
+  them, and lights that follow the theme are found by id or exact group
+  name only.
+- `ip`, `secret-tool` and `notify-send` are run from the system's own
+  directories, not through `PATH`, each with a time limit and a cap on its
+  output; the tool's process group is killed when its run ends.
+- Before reading or writing, the plugin checks the whole route to each of
+  its folders and refuses one that others can write to or replace, also
+  through an access list; `..` in a route is taken from the folder actually
+  reached, not from the text. It does
+  not follow links for its lock files, never replaces or removes a theme
+  hook that is not its own, and clears out partial files a killed run left
+  behind.
+- Text fields are writable only while focused or under the pointer and
+  have a length limit; the key field is cleared when the form goes away,
+  however it does. The panel
+  kills a helper that does not stop when asked, and only that one.
+- The test hooks (`ELD_GOVEE_TEST_API_BASE`) can no longer be used to send
+  a real key to a local port: with the hook set only a `test-` key is used,
+  and the LAN test hook is honoured only together with it.
+
+### Changed
+
+- `--notify` no longer shows the error text, only that a command failed.
+- A manual refresh (the `r` key, a right-click, IPC) is honoured at most
+  every two seconds. The bar tooltip lists at most 12 lights.
+
 ## 0.3.2 — 2026-12-04
 
 One fix, from the marketplace's review of 0.3.1.

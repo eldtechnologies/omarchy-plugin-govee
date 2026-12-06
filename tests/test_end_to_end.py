@@ -62,7 +62,7 @@ class Setup(Sandbox):
         self.assertEqual(stat.S_IMODE(os.stat(config_path).st_mode), 0o600)
 
     def test_rejected_key_is_not_stored(self):
-        result = self.cli("setup-save", stdin="wrong-key-0000\n", ok=False)
+        result = self.cli("setup-save", stdin="test-wrong-key-0000\n", ok=False)
         self.assertIn("rejected", result.stderr)
         self.assertFalse(os.path.exists(KEYRING_FILE))
 
@@ -321,9 +321,11 @@ class Hostile(Sandbox):
                  for i in range(200)]
         self.light.extra = fakes
         self.cli("setup-save", "--lan-only")
-        self.assertEqual([d["id"] for d in self.state()["devices"]], [LAN_ID])
+        # The flood comes from the light's own address here, and an address
+        # that names two ids is believed for neither.
+        self.assertLessEqual({d["id"] for d in self.state()["devices"]}, {LAN_ID})
         with open(os.path.join(self.home, "state", "eld-govee", "cache.json")) as handle:
-            self.assertEqual(list(json.load(handle)["lanKnown"]), [LAN_ID])
+            self.assertLessEqual(set(json.load(handle).get("lanKnown", {})), {LAN_ID})
 
     # The address a light had at the last scan may be another device's by now.
     OTHER_ID = "AB:AB:AB:AB:AB:AB:AB:AB"
@@ -435,9 +437,105 @@ class Hostile(Sandbox):
         self.cli("--notify", "on", "--", "--wait <b>x</b>", ok=False)
         with open(NOTIFY_LOG) as handle:
             args = handle.read().splitlines()
-        self.assertEqual(args[:4], ["-a", "Govee", "--", "Govee"])
-        self.assertNotIn("<b>", args[4])
+        # A fixed text: the command line of notify-send is public, so it
+        # carries no light or group name and nothing from the cloud.
+        self.assertEqual(args, ["-a", "Govee", "--", "Govee", "A command failed. Open the Govee panel for details."])
         self.cloud = FakeCloud()
+
+    def test_the_panel_passes_names_on_stdin_not_on_the_command_line(self):
+        self.setup_key()
+        result = run_cli("--args-stdin", env=self.env, stdin=json.dumps(["rename", "id:" + CLOUD_ID, "Reading nook"]) + "\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.device(CLOUD_ID)["name"], "Reading nook")
+        for bad in ("not json\n", "{}\n", "[]\n", json.dumps(["on", 5]) + "\n", json.dumps(["x" * 2000]) + "\n",
+                    "[" + "1," * 40000 + "1]\n"):
+            self.assertEqual(run_cli("--args-stdin", env=self.env, stdin=bad).returncode, 2)
+
+    def test_a_panel_target_is_exactly_what_it_names(self):
+        self.setup_key()
+        self.cli("group", "set", "Shelf", LAN_ID)
+        self.cli("on", "group:Shelf")
+        self.assertEqual(self.light.commands, [("turn", {"value": 1})])
+        self.cli("group", "remove", "Shelf")
+        # The group is gone; "Shelf" is also part of a light's name, which a
+        # loose match would now switch instead.
+        result = self.cli("off", "group:Shelf", ok=False)
+        self.assertIn("no longer exists", result.stderr)
+        self.assertEqual(self.cloud.controls, [])
+        self.assertIn("no longer listed", self.cli("on", "id:AA:AA:AA:AA:AA:AA:AA:AA", ok=False).stderr)
+        self.assertIn("no longer listed", self.cli("on", "id:Shelf Strip", ok=False).stderr)
+
+    def test_every_panel_command_takes_an_explicit_target(self):
+        self.setup_key()
+        self.cli("group", "set", "Office", LAN_ID, CLOUD_ID)
+
+        def panel(*args):
+            result = run_cli("--args-stdin", env=self.env, stdin=json.dumps(list(args)) + "\n")
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
+            return result
+
+        panel("on", "--", "group:Office")
+        panel("brightness", "--", "id:" + LAN_ID, "40")
+        panel("color", "--", "id:" + CLOUD_ID, "#00ff80")
+        panel("temp", "--", "group:Office", "3000")
+        panel("scene", "--", "id:" + CLOUD_ID, "Aurora")
+        self.assertIn("Aurora", panel("scenes", "--json", "--", "id:" + CLOUD_ID).stdout)
+        panel("hide", "--", "id:" + CLOUD_ID)
+        self.assertTrue(self.device(CLOUD_ID)["hidden"])
+        panel("unhide", "--", "id:" + CLOUD_ID)
+        panel("rename", "--", "id:" + CLOUD_ID, "-h")  # a name that looks like an option
+        self.assertEqual(self.device(CLOUD_ID)["name"], "-h")
+        panel("theme", "follow", "--", "group:Office")
+        panel("theme", "follow", "--", "id:" + LAN_ID)
+        self.assertTrue(next(g for g in self.state()["groups"] if g["name"] == "Office")["followsTheme"])
+        panel("theme", "unfollow", "--", "group:Office")
+        panel("theme", "unfollow", "--", "id:" + LAN_ID)
+        panel("off", "--", "all")
+        panel("dismiss")
+
+    def test_a_stop_mid_command_rolls_back_and_ends_at_once(self):
+        import signal
+        import subprocess
+        import sys
+        import time
+        from helpers import CLI
+        self.setup_key()
+        self.assertIs(self.device(CLOUD_ID)["power"], False)
+        self.cloud.hang.set()
+        proc = subprocess.Popen([sys.executable, CLI, "on", "id:" + CLOUD_ID], env=dict(os.environ, **self.env),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 10
+            while self.device(CLOUD_ID)["power"] is not True:  # the optimistic change is on screen
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            proc.send_signal(signal.SIGTERM)  # a second stop must not cut the rollback short
+            self.assertEqual(proc.wait(5), 128 + signal.SIGTERM)
+            self.assertLess(time.monotonic() - started, 3)  # did not wait for the request it had out
+        finally:
+            proc.kill()
+            proc.communicate()
+        lamp = self.device(CLOUD_ID)
+        self.assertIs(lamp["power"], False)
+        self.assertIn("did not finish", self.state()["error"]["message"])
+
+    def test_a_real_key_is_never_sent_to_the_test_server(self):
+        result = self.cli("setup-save", stdin="0a1b2c3d-4e5f-6789-abcd-ef0123456789\n", ok=False)
+        self.assertIn("refusing to send a real API key", result.stderr)
+        self.assertEqual(self.cloud.requests, [])
+
+    def test_a_hook_file_that_is_not_ours_is_left_alone(self):
+        self.setup_key()
+        hooks = os.path.join(self.home, ".config", "omarchy", "hooks", "theme-set.d")
+        os.makedirs(hooks)
+        with open(os.path.join(hooks, "eld-govee"), "w") as handle:
+            handle.write("#!/bin/sh\necho someone else's\n")
+        result = self.cli("theme", "follow", "all", ok=False)
+        self.assertIn("not this plugin's", result.stderr)
+        with open(os.path.join(hooks, "eld-govee")) as handle:
+            self.assertIn("someone else's", handle.read())
 
 
 if __name__ == "__main__":

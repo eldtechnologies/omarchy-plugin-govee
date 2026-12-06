@@ -9,19 +9,23 @@ and scenes, and writes their state to a file the panel watches.
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import getpass
-import html
 import http.client
 import ipaddress
 import json
+import grp
 import os
+import pwd
 import re
 import secrets
 import shlex
+import selectors
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -32,7 +36,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
 
@@ -97,7 +100,10 @@ if _test_api and _loopback_url(_test_api):
 LAN_SCAN_ADDR, LAN_SCAN_PORT, LAN_LISTEN_PORT, LAN_CONTROL_PORT = "239.255.255.250", 4001, 4002, 4003
 _test_lan = os.environ.get("ELD_GOVEE_TEST_LAN", "")  # "127.0.0.1:scan:listen:control"
 LAN_TEST = False
-if _test_lan.count(":") == 3 and _is_loopback(_test_lan.split(":")[0]):
+# Honoured only together with the API hook, under which no real key is used
+# (see Cloud): on its own the variable must not make loopback count as a light.
+if (API_BASE != "https://openapi.api.govee.com/router/api/v1"
+        and _test_lan.count(":") == 3 and _is_loopback(_test_lan.split(":")[0])):
     with contextlib.suppress(ValueError):
         _parts = _test_lan.split(":")
         LAN_SCAN_PORT, LAN_LISTEN_PORT, LAN_CONTROL_PORT = (int(p) for p in _parts[1:4])
@@ -108,12 +114,31 @@ DEVICE_LIST_TTL = 12 * 3600
 SCENE_TTL = 7 * 86400
 LAN_IP_TTL = 15 * 60
 MAX_RESPONSE = 4 * 1024 * 1024
+MAX_SMALL_RESPONSE = 256 * 1024  # a state or control answer
 CLOUD_DEADLINE = 20  # seconds for one whole cloud request, however slowly it trickles in
 # A LAN light answers a scan from its own address. Bound what one scan, and
 # the list of lights remembered between scans, can hold, so a noisy or
 # hostile host on the network cannot flood the panel with made-up lights.
 MAX_SCAN_DEVICES = 64
 MAX_LAN_KNOWN = 128
+# What the panel takes in is bounded here, where it is made, as well as where
+# it is read (Panel.qml reads at most 1 MiB of state.json): the shell that
+# hosts the panel also draws the bar and the lock screen.
+MAX_CLOUD_DEVICES = 256
+MAX_SCENE_LISTS = 32  # cached scene catalogues, of at most 500 scenes each
+# Stored sizes, measured as written (indented, non-ASCII escaped), so that the
+# parts of cache.json sum to well under MAX_FILE_BYTES whatever the cloud sends:
+# 32 scene lists of 192 KiB and a 4 MiB device list are 10 MiB.
+MAX_SCENE_LIST_BYTES = 192 * 1024
+MAX_DEVICE_LIST_BYTES = 4 * 1024 * 1024
+# A poll's cloud phase: no new request is started after this many seconds,
+# after one request has timed out, or when one more could not finish inside
+# the run's limit (see poll), which leaves a few seconds to write what the
+# poll did learn (not enough if another run holds the state lock that long).
+POLL_CLOUD_BUDGET = 20
+MAX_STATE_BYTES = 1000000
+MAX_FILE_BYTES = 16 * 1024 * 1024  # any JSON file of ours; the cache holds one cloud answer and the scenes
+MAX_OUTPUT_CHARS = 1024 * 1024  # all this run prints, per stream
 LAN_KNOWN_TTL = 30 * 86400
 
 DEVICE_ID = re.compile(r"[0-9A-F]{2}(?::[0-9A-F]{2}){5,7}")
@@ -126,35 +151,250 @@ COLOR_NAMES = {
 }
 
 
+_version = []
+
+
 def plugin_version():
-    """The version lives in manifest.json alone, so the two never drift."""
-    manifest = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "manifest.json")
-    try:
-        with open(manifest) as handle:
-            return json.load(handle).get("version", "unknown")
-    except (OSError, ValueError):
-        return "unknown"
+    """The version lives in manifest.json alone, so the two never drift.
+    Read once per run, and no more of the file than a manifest can be."""
+    if not _version:
+        manifest = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "manifest.json")
+        version = as_dict(read_json(manifest, {}, limit=65536)).get("version")
+        _version.append(version if isinstance(version, str) and re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", version)
+                        else "unknown")
+    return _version[0]
 
 
 class GoveeError(Exception):
     pass
 
 
-class TimedOut(GoveeError):
-    pass
+class TimedOut(BaseException):
+    """The run's deadline has passed. Not a GoveeError, and not an Exception:
+    no `except GoveeError`, `except Exception` or suppress() may take it for
+    an ordinary failure and carry on with no deadline left."""
+
+
+class Stopped(BaseException):
+    """The run was told to stop (SIGTERM from the panel's watchdog, SIGHUP,
+    SIGINT, SIGQUIT). Unwinds like TimedOut, so the rollback runs."""
 
 
 # Every run has a deadline, a little under the panel's watchdog, so a stuck
 # network ends in a clean rollback and an error rather than a kill.
-RUN_LIMITS = {"setup-save": 80, "demo": 75, "doctor": 60, "setup": 0}
+# Panel.qml stops a run after 60 seconds (setup-save: 90) and kills it 8
+# seconds after that. Every limit here is below its watchdog, and LEAVE_GRACE
+# is below those 8 seconds, so the helper's own rollback always comes first.
+RUN_LIMITS = {"setup-save": 80, "demo": 50, "doctor": 60, "setup": 0}
 RUN_LIMIT = 50
+ARGS_WAIT = 10  # seconds for the panel's argument line to arrive on stdin
+
+
+class CappedOutput:
+    """stdout or stderr, cut off after MAX_OUTPUT_CHARS. The panel collects
+    what the helper prints, in the shell's own process, so no run may print
+    without end, whatever a device or the cloud put into a name or a list."""
+
+    def __init__(self, stream, limit=MAX_OUTPUT_CHARS):
+        self._stream, self._room = stream, limit
+
+    def write(self, text):
+        piece = text[:max(self._room, 0)]
+        self._room -= len(piece)
+        if piece:
+            try:
+                self._stream.write(piece)
+            except BrokenPipeError:  # `eld-govee list | head`: nobody is reading any more
+                self._room = 0
+        return len(text)
+
+    def flush(self):
+        with contextlib.suppress(BrokenPipeError):
+            self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
 
 
 def _timed_out(signum, frame):
     raise TimedOut("took too long; gave up")
 
 
+# Once the deadline or a stop signal has arrived, the run is leaving: all that
+# is left is the rollback. It cannot be interrupted into a half-done one
+# (further stop signals are ignored), every lock wait in it is short, and if
+# it still has not finished LEAVE_GRACE seconds later the process ends there.
+LEAVE_GRACE = 6
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
+LOCK_WAIT = 20  # seconds to wait for another run's lock, normally
+LOCK_WAIT_LEAVING = 2
+_leaving = []
+_run_until = []  # when this run's own limit ends, on the monotonic clock (set in main)
+
+
+_children = set()  # process groups of children still running (see run_tool)
+
+
+def kill_children():
+    for group in list(_children):
+        with contextlib.suppress(OSError):
+            os.killpg(group, signal.SIGKILL)
+
+
+def _hard_exit(signum=None, frame=None):
+    kill_children()
+    os._exit(1)
+
+
+def _start_leaving(signum):
+    """Mark the run as leaving and arm the hard limit on what is left. The
+    handler for SIGALRM stays _leave: an alarm is the hard limit only once
+    the grace has really passed, so the run's own deadline, arriving late
+    (pending beside a stop, or while finish() had it blocked), is never
+    taken for it and cannot end the run before the rollback."""
+    _leaving.append(signum)
+    _leaving.append(time.monotonic() + LEAVE_GRACE - 1)  # alarm() counts whole seconds
+    signal.alarm(LEAVE_GRACE)
+
+
+def _leave(signum, frame):
+    if _leaving:
+        if signum == signal.SIGALRM and len(_leaving) > 1 and time.monotonic() >= _leaving[1]:
+            _hard_exit()
+        return  # already leaving: a second stop, or the deadline arriving late
+    _start_leaving(signum)
+    for other in STOP_SIGNALS:
+        signal.signal(other, signal.SIG_IGN)
+    if signum == signal.SIGALRM:
+        _timed_out(signum, frame)
+    raise Stopped("stopped")
+
+
 # ---- files ---------------------------------------------------------------
+
+
+_checked_dirs = set()
+_private_groups = {}
+
+
+def private_group(gid):
+    """Whether a group is this user's own and nobody else's (the "user
+    private group" of systems with umask 002): their primary group, with no
+    other member and no other account that has it as its primary group."""
+    if gid not in _private_groups:
+        private = False
+        with contextlib.suppress(KeyError, OSError):
+            me = pwd.getpwuid(os.getuid())
+            members = set(grp.getgrgid(gid).gr_mem) - {me.pw_name}
+            private = (gid == me.pw_gid and not members
+                       and not any(p.pw_gid == gid and p.pw_uid != me.pw_uid for p in pwd.getpwall()))
+        _private_groups[gid] = private
+    return _private_groups[gid]
+
+
+def _writable_by_others(info, path):
+    """World-writable, or group-writable for a group that is not this user's
+    alone. With an access list on the folder the group bits are its mask, so
+    they may stand for anyone it names: then group-writable is not private."""
+    if info.st_mode & 0o002:
+        return True
+    if not info.st_mode & 0o020:
+        return False
+    if not private_group(info.st_gid):
+        return True
+    try:
+        os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+        return True
+    except OSError as error:
+        return error.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP)
+
+
+def private_dir(path):
+    """Make sure a directory of ours exists and is ours alone, or refuse.
+
+    The route to it is walked from the root one component at a time, and
+    nothing is created, read or removed in it before the walk has passed:
+
+    - every folder on the way belongs to root or to this user and lets nobody
+      else rename what is in it (not writable by others, or sticky);
+    - a link on the way is followed only if it could not have been put there
+      by someone else, and then its target is walked by the same rule from
+      the root, so a link cannot hide a loose folder;
+    - missing folders are made here, private, inside a folder that passed;
+    - the directory itself belongs to this user and is writable by nobody
+      else.
+
+    With every folder on the route closed to others, nobody else can swap a
+    part of it between this check and a later use of the path, which is why
+    the path may then be used by name. (Root, and other programs running as
+    this user, are not what this guards against.) Checked once per run.
+    """
+    if path in _checked_dirs:
+        return
+    me = os.getuid()
+
+    def refuse(what, where):
+        raise GoveeError(f"{where} {what}, so {path} is not safe to use")
+
+    def components(route):
+        return [part for part in route.split(os.sep) if part and part != "."]
+
+    if not os.path.isabs(path):
+        refuse("is not an absolute path", path)
+    parts = components(path)
+    # `current` is always a folder reached one real component at a time, with
+    # no link left in it. So ".." is its parent, exactly as the kernel takes
+    # it, and never the text before it: "link/.." is not collapsed as text.
+    current, hops = os.sep, 0
+    while parts:
+        if parts[0] == "..":
+            parts.pop(0)
+            current = os.path.dirname(current)  # a folder already checked on the way here
+            continue
+        info = os.lstat(current)
+        if info.st_uid not in (0, me) or (_writable_by_others(info, current) and not info.st_mode & stat.S_ISVTX):
+            refuse("lets someone else replace what is in it", current)
+        child = os.path.join(current, parts.pop(0))
+        try:
+            info = os.lstat(child)
+        except FileNotFoundError:
+            os.mkdir(child, 0o700)
+            info = os.lstat(child)
+        if info.st_uid not in (0, me):
+            refuse("belongs to someone else", child)
+        if stat.S_ISLNK(info.st_mode):
+            hops += 1
+            if hops > 16:
+                refuse("is behind too many links", child)
+            target = os.readlink(child)
+            if os.path.isabs(target):
+                current = os.sep  # walked from the root again, by the same rule
+            parts = components(target) + parts  # a relative one goes on from the folder it is in
+        elif stat.S_ISDIR(info.st_mode):
+            current = child
+        else:
+            refuse("is not a folder", child)
+    info = os.lstat(current)
+    if info.st_uid != me or _writable_by_others(info, current):
+        refuse("must be yours, and writable by nobody else", current)
+    _checked_dirs.add(path)
+
+
+def sweep_temp(directory, name):
+    """Remove our own partial files a killed run left behind an hour or more
+    ago; at most a few, so this never becomes work of its own."""
+    prefix, cutoff, removed = f".{name}.", time.time() - 3600, 0
+    with contextlib.suppress(OSError):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if removed >= 8:
+                    break
+                if entry.name.startswith(prefix) and entry.name.endswith(".tmp"):
+                    with contextlib.suppress(OSError):
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mtime < cutoff:
+                            os.unlink(entry.path)
+                            removed += 1
 
 
 def write_atomic(path, data, mode=0o600):
@@ -162,7 +402,8 @@ def write_atomic(path, data, mode=0o600):
     final mode, never follows a planted link, starts with a dot (so a hooks
     directory never runs a half-written one) and is removed on failure."""
     directory, name = os.path.split(path)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
+    private_dir(directory)
+    sweep_temp(directory, name)
     tmp = os.path.join(directory, f".{name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode & 0o700)
     try:
@@ -176,16 +417,62 @@ def write_atomic(path, data, mode=0o600):
         raise
 
 
+def fit_state(state):
+    """The state the panel reads, kept under MAX_STATE_BYTES however many
+    devices and snapshots an account holds: the snapshot lists go first,
+    then devices from the end, and the panel is told."""
+    def size(value):
+        return len(json.dumps(value, indent=2).encode()) + 1
+
+    if not isinstance(state, dict) or size(state) <= MAX_STATE_BYTES:
+        return state
+    state = dict(state)
+    devices = [dict(d, snapshots=[]) if isinstance(d, dict) else d for d in as_list(state.get("devices"))]
+    state["devices"] = devices
+    dropped = False
+    while size(state) > MAX_STATE_BYTES and devices:
+        devices = devices[:len(devices) // 2]
+        state["devices"], dropped = devices, True
+    if dropped:
+        kept = {d.get("id") for d in devices if isinstance(d, dict)}
+        state["groups"] = [dict(g, members=[m for m in as_list(g.get("members")) if m in kept])
+                           for g in as_list(state.get("groups")) if isinstance(g, dict)][:len(devices)]
+        state["error"] = {"message": "too many devices to show them all", "at": time.time()}
+    if size(state) > MAX_STATE_BYTES:
+        state = {"configured": bool(state.get("configured")), "devices": [], "groups": [],
+                 "error": {"message": "too much to show", "at": time.time()}}
+    return state
+
+
 def write_json(path, value):
-    write_atomic(path, json.dumps(value, indent=2) + "\n")
-
-
-def read_json(path, default):
+    if path == STATE_PATH:
+        value = fit_state(value)
     try:
-        with open(path) as handle:
-            value = json.load(handle)
+        data = json.dumps(value, indent=2) + "\n"
+    except (ValueError, RecursionError):
+        raise GoveeError(f"cannot store {os.path.basename(path)}: not plain data")
+    # Never write what read_json would refuse to read back.
+    if len(data.encode()) > MAX_FILE_BYTES:
+        raise GoveeError(f"cannot store {os.path.basename(path)}: too large")
+    write_atomic(path, data)
+
+
+def read_json(path, default, limit=None):
+    """A JSON file of ours, or `default` when it is missing, malformed, not a
+    regular file or larger than anything this helper writes: the size is
+    checked on the open file before any of it is read."""
+    limit = MAX_FILE_BYTES if limit is None else limit
+    try:
+        with open(path, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                return default
+            raw = handle.read(limit + 1)
+        if len(raw) > limit:
+            return default
+        value = json.loads(raw)
         return value if isinstance(value, type(default)) else default
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return default
 
 
@@ -193,13 +480,36 @@ def read_json(path, default):
 def locked(path):
     """Serialize read-modify-write cycles between concurrent helper runs:
     the panel fires a command per click, and they overlap."""
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    private_dir(STATE_DIR)
+    # A lock this process already holds is used as it is. That matters when
+    # the deadline or a stop arrives inside a locked section: the rollback
+    # that follows needs the same lock, and must not wait for itself.
+    # Held per thread: another thread of this process waits like anyone else.
+    key = (threading.get_ident(), path)
+    nested = key in _held
+    if not nested:
+        _held[key] = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = _held[key]
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        # Never an unbounded wait on another process: a run that is stopped
+        # or stuck while holding the lock must not hold this one up for
+        # good, least of all while this one is rolling back.
+        deadline = time.monotonic() + (LOCK_WAIT_LEAVING if _leaving else LOCK_WAIT)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # no wait at all on a descriptor that has it
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise GoveeError("another eld-govee run is busy; try again")
+                time.sleep(0.05)
         yield
     finally:
-        os.close(fd)
+        if not nested and _held.pop(key, None) is not None:
+            os.close(fd)
+
+
+_held = {}
 
 
 def clean_text(value, fallback="", limit=60):
@@ -287,6 +597,107 @@ KEYRING_SERVICE = "eld-govee"
 _key_cache = {}
 
 
+# ---- child processes -----------------------------------------------------
+
+TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
+# True only under the loopback API hook, where a real key is refused (see
+# Cloud): the LAN hook alone leaves the real cloud and the real key in use.
+TEST_HOOKS = API_BASE != "https://openapi.api.govee.com/router/api/v1"
+
+
+def find_tool(name):
+    """A system program by its fixed location, never through PATH: one of
+    these is handed the API key and another decides which addresses are
+    local. (Under the loopback test hooks PATH is used, for the fakes.)"""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name):
+        return None
+    if TEST_HOOKS:
+        return shutil.which(name)
+    for directory in TOOL_DIRS:
+        path = os.path.join(directory, name)
+        if os.access(path, os.X_OK) and os.path.isfile(path):
+            return path
+    return None
+
+
+def run_tool(argv, stdin=None, timeout=5, limit=65536):
+    """Run a child to its end: (returncode, stdout, stderr) as text, or None
+    if it could not be started or ran out of time.
+
+    Every child goes through here, so each has an elapsed deadline that also
+    covers its descendants (its own process group is killed) and the reading
+    of its pipes, keeps at most `limit` bytes of each stream however much it
+    prints, and gets no terminal or inherited stdin.
+    """
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    except OSError:
+        return None
+    _children.add(proc.pid)  # its own process group, since it started a session
+    kept = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+    deadline = time.monotonic() + timeout
+    finished = False
+    try:
+        if stdin is not None:
+            # Small enough for the pipe. A child that left without reading
+            # is its exit code: main() has SIGPIPE ignored, so the write
+            # fails with an error here rather than ending this process.
+            with contextlib.suppress(OSError):
+                proc.stdin.write(stdin.encode())
+                proc.stdin.close()
+        with selectors.DefaultSelector() as selector:
+            for stream in kept:
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                for key, _ in selector.select(remaining):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    else:  # past the cap it is read and dropped, so the child cannot block on a full pipe
+                        room = limit - len(kept[key.fileobj])
+                        kept[key.fileobj] += chunk[:max(room, 0)]
+        # Wait for the child without reaping it: until it is reaped its pid,
+        # and so its group's id, cannot have been handed to anything else.
+        gone = False
+        while not gone:
+            try:
+                if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+                    break
+            except ChildProcessError:
+                gone = True  # reaped by someone else: its pid is no longer ours to signal
+                break
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.005)
+        if not gone:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)  # what it left behind in its group
+        # From here its pid may be reused: no path below signals it again.
+        finished = True
+        _children.discard(proc.pid)
+        proc.wait(1)
+        return (proc.returncode, kept[proc.stdout].decode("utf-8", "replace"),
+                kept[proc.stderr].decode("utf-8", "replace"))
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        if not finished:  # not reaped yet, so the group is still its own
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                proc.wait(1)
+        _children.discard(proc.pid)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            with contextlib.suppress(Exception):
+                if stream:
+                    stream.close()
+
+
 class KeyringUnavailable(Exception):
     pass
 
@@ -302,60 +713,90 @@ NO_SECRET_SERVICE = re.compile(r"org\.freedesktop\.secrets was not provided by a
 
 
 def _secret_tool(args, secret=None):
-    tool = shutil.which("secret-tool")
+    """(returncode, stdout) from secret-tool, which gets the key on stdin."""
+    tool = find_tool("secret-tool")
     if not tool:
-        raise NoKeyring("secret-tool is not installed (package libsecret)")
-    try:
-        result = subprocess.run([tool, *args], input=secret, capture_output=True,
-                                text=True, timeout=10)
-    except subprocess.TimeoutExpired:
+        raise NoKeyring("secret-tool is not installed (it comes with libsecret)")
+    result = run_tool([tool, *args], stdin=secret, timeout=10, limit=4096)
+    if result is None:
         raise KeyringUnavailable("the keyring did not answer; is it locked?")
-    if result.returncode != 0 and result.stderr.strip():
-        reason = clean_text(result.stderr.strip().splitlines()[-1], "", 160)
-        raise (NoKeyring if NO_SECRET_SERVICE.search(result.stderr) else KeyringUnavailable)(reason)
-    return result
+    code, out, err = result
+    if code != 0 and err.strip():
+        reason = clean_text(err.strip().splitlines()[-1], "", 160)
+        raise (NoKeyring if NO_SECRET_SERVICE.search(err) else KeyringUnavailable)(reason)
+    return code, out
 
 
 def keyring_store(key):
-    result = _secret_tool(["store", "--label=Govee API key", "service", KEYRING_SERVICE,
-                           "account", "default"], secret=key)
-    if result.returncode != 0:
+    code, _ = _secret_tool(["store", "--label=Govee API key", "service", KEYRING_SERVICE,
+                            "account", "default"], secret=key)
+    if code != 0:
         raise KeyringUnavailable("the keyring refused to store the key")
     _key_cache["default"] = key
 
 
 def keyring_lookup():
     if "default" not in _key_cache:
-        result = _secret_tool(["lookup", "service", KEYRING_SERVICE, "account", "default"])
-        _key_cache["default"] = result.stdout.strip() if result.returncode == 0 else ""
+        code, out = _secret_tool(["lookup", "service", KEYRING_SERVICE, "account", "default"])
+        _key_cache["default"] = out.strip() if code == 0 else ""
     return _key_cache["default"]
 
 
 def keyring_clear():
     """Remove every key this plugin stored, whatever its account attribute."""
     _key_cache.pop("default", None)
-    result = _secret_tool(["clear", "service", KEYRING_SERVICE])
-    if result.returncode != 0:
+    code, _ = _secret_tool(["clear", "service", KEYRING_SERVICE])
+    if code != 0:
         raise KeyringUnavailable("the keyring did not remove the key")
 
 
+MAX_CONFIG_BYTES = 1024 * 1024
+MAX_GROUPS = 64
+MAX_LISTED = 512  # members of a group, aliases, hidden lights, followers
+
+
+def group_name_ok(name):
+    """A group's name is never "all", never the shape of a device id and never
+    starts like an explicit target, so no target can mean two things."""
+    return bool(name) and name.lower() != "all" and not norm_id(name) \
+        and not name.lower().startswith(("id:", "group:"))
+
+
+def first(items, count):
+    """The first `count` of an iterable, without building the rest."""
+    out = []
+    for item in items:
+        if len(out) >= count:
+            break
+        out.append(item)
+    return out
+
+
 def load_config():
-    try:
-        with open(CONFIG_PATH) as handle:
-            config = json.load(handle)
-    except FileNotFoundError:
+    private_dir(CONFIG_DIR)  # before the first read from it, not only before a write
+    missing = object()
+    config = missing
+    if os.path.lexists(CONFIG_PATH):
+        config = read_json(CONFIG_PATH, missing, limit=MAX_CONFIG_BYTES)
+        if not isinstance(config, dict):
+            raise GoveeError(f"cannot read {CONFIG_PATH}: not a settings file of at most 1 MiB")
+    if config is missing:
         config = {}
-    except (OSError, ValueError) as error:
-        raise GoveeError(f"cannot read {CONFIG_PATH}: {error}")
-    if not isinstance(config, dict):
-        config = {}
-    # The file is the user's to edit: keep only entries of the right shape.
-    config["groups"] = {clean_text(name, "", 40): [m for m in as_list(members) if norm_id(m) == m]
-                        for name, members in as_dict(config.get("groups")).items() if clean_text(name, "", 40)}
-    config["aliases"] = {k: clean_text(v, "", 40) for k, v in as_dict(config.get("aliases")).items()
-                         if norm_id(k) == k and isinstance(v, str) and clean_text(v, "", 40)}
-    config["hidden"] = [k for k in as_list(config.get("hidden")) if isinstance(k, str) and norm_id(k) == k]
-    config["followTheme"] = [k for k in as_list(config.get("followTheme")) if isinstance(k, str)]
+    # The file is the user's to edit: keep only entries of the right shape,
+    # and only so many of them.
+    groups = {}
+    for name, members in first(as_dict(config.get("groups")).items(), MAX_GROUPS * 4):
+        name = clean_text(name, "", 40)
+        if group_name_ok(name) and len(groups) < MAX_GROUPS:
+            groups[name] = first((m for m in as_list(members) if norm_id(m) == m), MAX_LISTED)
+    config["groups"] = groups
+    config["aliases"] = dict(first(((k, clean_text(v, "", 40)) for k, v in as_dict(config.get("aliases")).items()
+                                    if norm_id(k) == k and isinstance(v, str) and clean_text(v, "", 40)), MAX_LISTED))
+    config["hidden"] = first((k for k in as_list(config.get("hidden")) if isinstance(k, str) and norm_id(k) == k),
+                             MAX_LISTED)
+    config["followTheme"] = first((k for k in as_list(config.get("followTheme"))
+                                   if isinstance(k, str) and (norm_id(k) == k or clean_text(k, "", 40) == k)),
+                                  MAX_LISTED)
     return config
 
 
@@ -375,17 +816,25 @@ def save_config(config):
     stored = dict(config)
     if stored.get("keyStore") == "keyring":
         stored.pop("apiKey", None)
-    write_json(CONFIG_PATH, stored)
-    os.chmod(CONFIG_DIR, 0o700)
+    write_json(CONFIG_PATH, stored)  # into a folder private_dir() has checked
 
 
 def api_key(config):
     if config.get("keyStore") == "keyring":
         try:
-            return keyring_lookup()
+            key = keyring_lookup()
         except KeyringUnavailable as error:
             raise GoveeError(f"cannot read the API key from the keyring: {error}")
-    return str(config.get("apiKey") or "")
+    else:
+        key = config.get("apiKey") or ""
+    # Checked on the way back in as it was on the way in: a stored key that
+    # is not the shape of a key never reaches a request header or a message.
+    key = key.strip() if isinstance(key, str) else ""
+    if DEMO:
+        return "demo"  # DemoCloud's; there is no real key in demo mode
+    if key and not valid_key(key):
+        raise GoveeError("the stored API key is not a valid key; set it again")
+    return key
 
 
 def has_cloud(config):
@@ -428,8 +877,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 # Proxy settings are honoured for the real API, never for the loopback test
 # base, which must not carry a key anywhere else.
-_opener = (urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
-           if API_BASE != "https://openapi.api.govee.com/router/api/v1" else urllib.request.build_opener(_NoRedirect))
+def tls_context():
+    """TLS as this helper requires it, not as the defaults happen to be:
+    1.2 or newer, the certificate verified against the system's roots, and
+    the name in it checked against the host."""
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
+
+
+_https = urllib.request.HTTPSHandler(context=tls_context())
+_opener = (urllib.request.build_opener(_NoRedirect, _https, urllib.request.ProxyHandler({}))
+           if API_BASE != "https://openapi.api.govee.com/router/api/v1"
+           else urllib.request.build_opener(_NoRedirect, _https))
 _usage_lock = threading.Lock()
 _usage = {"requests": 0}
 
@@ -439,10 +901,10 @@ def count_request():
         _usage["requests"] += 1
 
 
-def read_bounded(response, deadline):
+def read_bounded(response, deadline, limit=MAX_RESPONSE):
     """The body, in chunks, capped in size and in total time: a socket
     timeout alone lets a server that trickles a byte at a time hold a request
-    open indefinitely."""
+    open indefinitely. Error bodies are read through here too."""
     chunks, size = [], 0
     while True:
         if time.monotonic() > deadline:
@@ -451,17 +913,100 @@ def read_bounded(response, deadline):
         if not chunk:
             return b"".join(chunks)
         size += len(chunk)
-        if size > MAX_RESPONSE:
+        if size > limit:
             raise GoveeError("the Govee cloud sent an answer that is too large")
         chunks.append(chunk)
 
 
+def within(seconds, work, late):
+    """work(), or GoveeError(late) once `seconds` have passed.
+
+    The elapsed bound for things that have none of their own: a request's
+    name lookup, connect, TLS handshake and headers each have only a
+    per-operation socket timeout, which a peer that trickles resets forever.
+    The work runs on a daemon thread; when time is up it is abandoned where
+    it is, and neither this call nor the end of the process waits for it.
+    """
+    box = []
+
+    def run():
+        try:
+            box.append((True, work()))
+        except BaseException as error:  # handed to the caller below
+            box.append((False, error))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if not box:
+        raise GoveeError(late)
+    ok, value = box[0]
+    if ok:
+        return value
+    raise value
+
+
+def in_parallel(work, items, workers=6):
+    """[work(item), ...] on a few threads, for cloud requests.
+
+    The threads are daemons and nothing joins them: not this function when
+    the run's deadline or a stop arrives in the main thread while one is in a
+    socket (the rollback behind it must not wait), and not the interpreter
+    when the process ends. `items` is one entry per device, so bounded.
+    """
+    items = list(items)
+    results = [None] * len(items)
+    pending = iter(range(len(items)))
+    lock, finished, stop = threading.Lock(), threading.Semaphore(0), threading.Event()
+
+    def run():
+        while not stop.is_set():
+            with lock:
+                index = next(pending, None)
+            if index is None:
+                return
+            try:
+                results[index] = (True, work(items[index]))
+            except BaseException as error:  # raised again in the caller
+                results[index] = (False, error)
+            finished.release()
+
+    for _ in range(min(workers, len(items))):
+        threading.Thread(target=run, daemon=True).start()
+    try:
+        for _ in items:
+            finished.acquire()  # a signal in the main thread interrupts this wait
+    finally:
+        stop.set()
+    for ok, value in results:
+        if not ok:
+            raise value
+    return [value for _, value in results]
+
+
 class Cloud:
     def __init__(self, key, timeout=8):
+        # The loopback test hook speaks plain HTTP. A real key never goes
+        # there: under the hook only a key that says it is a test key is used.
+        if TEST_HOOKS and API_BASE.startswith("http://") and not key.startswith("test-"):
+            raise GoveeError("ELD_GOVEE_TEST_API_BASE is set: refusing to send a real API key to a test server")
         self.key = key
         self.timeout = timeout
 
     def request(self, method, path, body=None):
+        """One request, start to finish, within CLOUD_DEADLINE (and a moment
+        for the answer to be handed back): the name lookup, connect, TLS,
+        headers, body or error body, all of it."""
+        if _leaving:
+            # A worker thread outlives the stop by a few seconds; it must not
+            # begin anything the rollback has already written off.
+            raise GoveeError("stopped")
+        return within(CLOUD_DEADLINE + 2, lambda: self._request(method, path, body),
+                      "the Govee cloud took too long to answer")  # poll() knows this sentence
+
+    def _request(self, method, path, body=None):
+        if _leaving:
+            raise GoveeError("stopped")
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(API_BASE + path, data=data, method=method, headers={
             "Govee-API-Key": self.key,
@@ -472,22 +1017,35 @@ class Cloud:
         deadline = time.monotonic() + CLOUD_DEADLINE
         try:
             with _opener.open(request, timeout=self.timeout) as response:
-                raw = read_bounded(response, deadline)
+                # Device lists and scene catalogues can be large; a state or
+                # control answer cannot, and six of them are read at once.
+                large = path in ("/user/devices", "/device/scenes", "/device/diy-scenes")
+                raw = read_bounded(response, deadline, limit=MAX_RESPONSE if large else MAX_SMALL_RESPONSE)
         except urllib.error.HTTPError as error:
+            # The error carries the connection: read what little is wanted of
+            # its body under the same deadline and cap, then let go of it.
+            detail = ""
+            try:
+                if error.code not in (401, 403, 429):
+                    body = json.loads(read_bounded(error, deadline, limit=65536))
+                    detail = clean_text(body.get("msg") or body.get("message"), "", 120)
+            except (ValueError, AttributeError, OSError, RecursionError, http.client.HTTPException, GoveeError):
+                pass  # no detail: too slow, too large or not JSON
+            finally:
+                with contextlib.suppress(Exception):
+                    error.close()
             if error.code in (401, 403):
                 raise GoveeError("the Govee API key was rejected")
             if error.code == 429:
                 raise GoveeError("Govee's request limit was reached; try again later")
-            detail = ""
-            try:
-                body = json.loads(error.read(65536))
-                detail = clean_text(body.get("msg") or body.get("message"), "", 120)
-            except (ValueError, AttributeError, OSError, RecursionError, http.client.HTTPException):
-                pass
             raise GoveeError(f"Govee cloud error {error.code}" + (f": {detail}" if detail else ""))
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             reason = clean_text(getattr(error, "reason", error), "connection failed", 160)
             raise GoveeError(f"cannot reach the Govee cloud: {reason}")
+        except ValueError:
+            # http.client refusing a header or a URL. Its message quotes what
+            # it refused, which may be the key: say nothing of it.
+            raise GoveeError("cannot send that request to the Govee cloud")
         try:
             payload = json.loads(raw)
         except (ValueError, RecursionError):
@@ -542,6 +1100,23 @@ class Cloud:
 
 def as_dict(value):
     return value if isinstance(value, dict) else {}
+
+
+def stored_size(value):
+    """Bytes `value` takes in one of our JSON files, as write_json writes it
+    (nesting inside the file adds a little indentation on top)."""
+    return len(json.dumps(value, indent=2).encode()) + 1
+
+
+def fit_items(items, limit):
+    """The leading items whose stored size together stays within `limit`."""
+    kept, total = [], 2
+    for item in items:
+        total += stored_size([item])  # as it sits in the list, indented one level
+        if total > limit:
+            break
+        kept.append(item)
+    return kept
 
 
 def as_list(value):
@@ -618,6 +1193,50 @@ def summarize_cloud(raw):
     }
 
 
+def storable_devices(raw_list):
+    """The cloud's device list as it is kept in cache.json: only switchable
+    devices, at most MAX_CLOUD_DEVICES of them, and of each only the fields
+    summarize_cloud() reads, rebuilt from its checked result. What the cloud
+    sent is never stored as sent: its size on disk would be the cloud's to
+    choose (indented JSON of a deeply nested answer grows many times over)."""
+    stored, size = [], 2
+    for raw in as_list(raw_list):
+        device = summarize_cloud(raw)
+        if not device:
+            continue
+        had = {cap_key(c) for c in as_list(raw.get("capabilities")) if isinstance(c, dict)}
+
+        def cap(kind, instance, parameters=None):
+            return {"type": f"devices.capabilities.{kind}", "instance": instance, "parameters": parameters or {}}
+
+        def span(pair):
+            return {"range": {"min": pair[0], "max": pair[1]}}
+
+        caps = [cap("on_off", "powerSwitch")]
+        if device["supports"]["brightness"]:
+            caps.append(cap("range", "brightness", span(device["brightnessRange"])))
+        if device["supports"]["color"]:
+            caps.append(cap("color_setting", "colorRgb"))
+        if device["supports"]["temp"]:
+            caps.append(cap("color_setting", "colorTemperatureK", span(device["tempRange"])))
+        for instance in ("lightScene", "diyScene"):
+            if ("dynamic_scene", instance) in had:
+                caps.append(cap("dynamic_scene", instance))
+        if device["snapshots"]:
+            caps.append(cap("dynamic_scene", "snapshot",
+                            {"options": [{"name": o["name"], "value": o["value"]} for o in device["snapshots"]]}))
+        entry = {"sku": device["sku"], "device": device["id"], "deviceName": device["cloudName"],
+                 "type": "devices.types.socket" if device["kind"] == "plug" else "devices.types.light",
+                 "capabilities": caps}
+        size += stored_size([entry])
+        if size > MAX_DEVICE_LIST_BYTES:
+            break  # the list as stored has a size of its own, not only a count
+        stored.append(entry)
+        if len(stored) >= MAX_CLOUD_DEVICES:
+            break
+    return stored
+
+
 def read_cloud_state(capabilities, device):
     """Turn /device/state capabilities into our fields."""
     values = {}
@@ -666,30 +1285,43 @@ def from_percent(percent, span):
 
 
 _networks = []
+_own_addresses = set()
 
 
 def local_networks():
-    """The IPv4 networks this machine is directly on, from `ip`."""
+    """The IPv4 networks this machine is directly on, from `ip`: those of
+    interfaces that are up and have a carrier. Read once per run."""
     if not _networks:
+        tool = find_tool("ip")
+        result = run_tool([tool, "-j", "-4", "addr", "show"], timeout=3, limit=1024 * 1024) if tool else None
         try:
-            out = subprocess.run(["ip", "-j", "-4", "addr", "show"], capture_output=True, text=True, timeout=3).stdout
-            for link in as_list(json.loads(out or "[]")):
-                for info in as_list(as_dict(link).get("addr_info")):
-                    info = as_dict(info)
-                    with contextlib.suppress(ValueError, TypeError):
-                        net = ipaddress.ip_interface(f"{info['local']}/{info['prefixlen']}").network
-                        if not net.is_loopback:
-                            _networks.append(net)
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-            pass
+            links = as_list(json.loads(result[1] or "[]")) if result and result[0] == 0 else []
+        except (ValueError, RecursionError):
+            links = []
+        for link in first(links, 256):
+            link = as_dict(link)
+            flags = as_list(link.get("flags"))
+            # Without a carrier nothing is reachable through it, so its
+            # network does not count; its addresses are still this machine's.
+            carrier = link.get("operstate") != "DOWN" and "UP" in flags and "LOWER_UP" in flags
+            for info in first(as_list(link.get("addr_info")), 64):
+                info = as_dict(info)
+                with contextlib.suppress(ValueError, TypeError, KeyError):
+                    interface = ipaddress.ip_interface(f"{info['local']}/{info['prefixlen']}")
+                    _own_addresses.add(str(interface.ip))
+                    if carrier and not interface.network.is_loopback:
+                        _networks.append(interface.network)
         _networks.append(None)  # looked, whatever was found
     return [n for n in _networks if n is not None]
 
 
 def lan_source_ok(ip):
     """Lights live on a network this machine is directly on. Anything else is
-    not a light, wherever it claims to be from. Without `ip`, private and
-    link-local addresses count."""
+    not a light, wherever it claims to be from; nor is this machine itself,
+    where another user could answer from one of its own addresses. When the
+    networks cannot be read, nothing counts: no guess takes their place."""
+    if not isinstance(ip, str):
+        return False
     try:
         address = ipaddress.ip_address(ip)
     except ValueError:
@@ -699,10 +1331,10 @@ def lan_source_ok(ip):
     if address.version != 4 or address.is_multicast or address.is_unspecified:
         return False
     networks = local_networks()
-    if networks:
-        return any(address in net and (net.prefixlen >= 31 or address not in (net.network_address, net.broadcast_address))
-                   for net in networks)
-    return address.is_private or address.is_link_local
+    if str(address) in _own_addresses:
+        return False
+    return any(address in net and (net.prefixlen >= 31 or address not in (net.network_address, net.broadcast_address))
+               for net in networks)
 
 
 class Lan:
@@ -711,13 +1343,21 @@ class Lan:
         self.conflicts = set()
 
     def __enter__(self):
+        # Before anything is sent, discovery included: with no network of our
+        # own known, there is nowhere a light could be, and nothing goes out.
+        if not local_networks() and not LAN_TEST:
+            raise GoveeError("cannot tell which networks this computer is on, so the LAN is not used "
+                             "(is the `ip` command there, and a network up?)")
         self._lock = locked(LAN_LOCK)
         self._lock.__enter__()
         try:
             # No SO_REUSEADDR: another program, or another user, already on
             # this port should be an error, not a silent theft of the replies.
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            # Nothing this socket sends can cross a router: one hop, for the
+            # group and for single lights alike.
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 1)
             sock.bind(("", LAN_LISTEN_PORT))
             self.sock = sock
         except OSError as error:
@@ -730,10 +1370,21 @@ class Lan:
             self.sock.close()
         self._lock.__exit__(*exc)
 
-    def _send(self, address, port, cmd, data):
+    def _send_to_light(self, ip, port, cmd, data):
+        """Send to one light's address, if it is on a network this machine is
+        directly on. A remembered address from another network (a laptop that
+        has moved) may be anyone's there, or route out through the gateway:
+        nothing is sent to it, not even the question who it is."""
+        if not lan_source_ok(ip):
+            raise GoveeError("that address is not on a network this computer is on")
+        # The kernel is told as well: MSG_DONTROUTE sends only to a directly
+        # connected address and fails otherwise, whatever the check above saw.
+        self._send(ip, port, cmd, data, flags=socket.MSG_DONTROUTE)
+
+    def _send(self, address, port, cmd, data, flags=0):
         message = json.dumps({"msg": {"cmd": cmd, "data": data}}).encode()
         try:
-            self.sock.sendto(message, (address, port))
+            self.sock.sendto(message, flags, (address, port))
         except OSError as error:
             raise GoveeError(f"cannot send on the local network: {error.strerror or error}")
 
@@ -761,7 +1412,7 @@ class Lan:
 
     def scan(self, timeout=1.6):
         """{device_id: {"ip", "sku"}} for every device with LAN Control on."""
-        found, by_ip, conflicts = {}, {}, set()
+        found, by_ip, conflicts, two_faced = {}, {}, set(), set()
         for _ in range(2):  # UDP: ask twice in case the first is lost
             self._send(LAN_SCAN_ADDR, LAN_SCAN_PORT, "scan", {"account_topic": "reserve"})
         for ip, cmd, data in self._receive(time.monotonic() + timeout):
@@ -771,10 +1422,12 @@ class Lan:
             if not device_id or not sku:
                 continue
             # The address we act on is the one the reply came from, never one
-            # named inside the payload. One light per address; an id claimed
+            # named inside the payload. One light per address: an address
+            # that names two ids is believed for neither, and an id claimed
             # from two addresses is not trusted on the LAN this time (the
             # cloud, if there is one, takes it).
             if by_ip.get(ip, device_id) != device_id:
+                two_faced.add(ip)
                 continue
             if device_id in found and found[device_id]["ip"] != ip:
                 conflicts.add(device_id)
@@ -783,7 +1436,7 @@ class Lan:
             by_ip[ip] = device_id
             found[device_id] = {"ip": ip, "sku": sku}
         self.conflicts = conflicts
-        return {k: v for k, v in found.items() if k not in conflicts}
+        return {k: v for k, v in found.items() if k not in conflicts and v["ip"] not in two_faced}
 
     def confirm(self, expected, timeout=0.8):
         """Ask the addresses in {ip: device_id} who they are now.
@@ -798,10 +1451,12 @@ class Lan:
         counts.
         """
         said = {}
+        asked = 0
         for ip in expected:
-            with contextlib.suppress(GoveeError):  # an unroutable address simply stays silent
-                self._send(ip, LAN_SCAN_PORT, "scan", {"account_topic": "reserve"})
-        if not expected:
+            with contextlib.suppress(GoveeError):  # off this network, or unroutable: it stays silent
+                self._send_to_light(ip, LAN_SCAN_PORT, "scan", {"account_topic": "reserve"})
+                asked += 1
+        if not asked:
             return said
         with contextlib.suppress(GoveeError):
             self._send(LAN_SCAN_ADDR, LAN_SCAN_PORT, "scan", {"account_topic": "reserve"})
@@ -817,7 +1472,7 @@ class Lan:
 
     def command(self, ip, cmd, data):
         """Send a control. The caller has confirm()ed the address first."""
-        self._send(ip, LAN_CONTROL_PORT, cmd, data)
+        self._send_to_light(ip, LAN_CONTROL_PORT, cmd, data)
 
     def status(self, ips, timeout=1.0):
         """{ip: fields} for the devices that answered devStatus. The answer
@@ -826,7 +1481,7 @@ class Lan:
         wanted = set()
         for ip in set(ips):
             with contextlib.suppress(GoveeError):  # one unroutable address is that light's miss
-                self._send(ip, LAN_CONTROL_PORT, "devStatus", {})
+                self._send_to_light(ip, LAN_CONTROL_PORT, "devStatus", {})
                 wanted.add(ip)
         answers = {}
         for ip, cmd, data in self._receive(time.monotonic() + timeout):
@@ -997,38 +1652,42 @@ def lan_message(action, value):
 
 def local_subnet():
     """The network behind the default route, for the firewall hint."""
+    tool = find_tool("ip")
+    if not tool:
+        return ""
     try:
-        route = json.loads(subprocess.run(["ip", "-j", "-4", "route", "show", "default"],
-                                          capture_output=True, text=True, timeout=3).stdout or "[]")
-        dev = route[0]["dev"]
-        addrs = json.loads(subprocess.run(["ip", "-j", "-4", "addr", "show", "dev", dev],
-                                          capture_output=True, text=True, timeout=3).stdout or "[]")
-        info = addrs[0]["addr_info"][0]
+        route = run_tool([tool, "-j", "-4", "route", "show", "default"], timeout=3)
+        dev = json.loads(route[1] or "[]")[0]["dev"]
+        if not isinstance(dev, str) or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,15}", dev):
+            return ""
+        addrs = run_tool([tool, "-j", "-4", "addr", "show", "dev", dev], timeout=3)
+        info = json.loads(addrs[1] or "[]")[0]["addr_info"][0]
         return str(ipaddress.ip_interface(f"{info['local']}/{info['prefixlen']}").network)
-    except (OSError, ValueError, LookupError, subprocess.TimeoutExpired):
+    except (ValueError, LookupError, TypeError, RecursionError):
+        return ""
+
+
+def read_start(path, limit=262144):
+    """The first `limit` bytes of a system file as text, or "" if it cannot
+    be read."""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(limit).decode("utf-8", "replace")
+    except OSError:
         return ""
 
 
 def firewall_hint():
     """ufw with a dropping input policy eats the devices' replies on 4002,
     which makes LAN discovery look like no device supports it."""
-    try:
-        with open("/etc/ufw/ufw.conf") as handle:
-            if not re.search(r"^ENABLED=yes", handle.read(), re.M):
-                return ""
-        with open("/etc/default/ufw") as handle:
-            policy = re.search(r'^DEFAULT_INPUT_POLICY="?(\w+)', handle.read(), re.M)
-        if policy and policy.group(1).upper() == "ACCEPT":
-            return ""
-    except OSError:
+    if not re.search(r"^ENABLED=yes", read_start("/etc/ufw/ufw.conf"), re.M):
+        return ""
+    policy = re.search(r'^DEFAULT_INPUT_POLICY="?(\w+)', read_start("/etc/default/ufw"), re.M)
+    if policy and policy.group(1).upper() == "ACCEPT":
         return ""
     for path in ("/etc/ufw/user.rules", "/etc/ufw/before.rules"):
-        try:
-            with open(path) as handle:
-                if re.search(rf"--dport {LAN_LISTEN_PORT}\b", handle.read()):
-                    return ""
-        except OSError:
-            pass
+        if re.search(rf"--dport {LAN_LISTEN_PORT}\b", read_start(path)):
+            return ""
     # Only ever the subnet we are on, read from the routing table and
     # rebuilt by ipaddress, so the command holds nothing from the network.
     subnet = local_subnet()
@@ -1081,7 +1740,7 @@ def flush_usage():
 
     cache = update_file(CACHE_PATH, change)
     with locked(STATE_LOCK):
-        state = read_json(STATE_PATH, {})
+        state = read_state()
         if state.get("devices") is not None:
             state["usage"] = {"today": usage_today(cache), "limit": DAILY_LIMIT}
             write_json(STATE_PATH, state)
@@ -1097,7 +1756,7 @@ def build_registry(config, cache, lan_found):
     registry = {}
     for raw in as_list(as_dict(cache.get("devices")).get("list")):
         device = summarize_cloud(raw)
-        if device:
+        if device and (device["id"] in registry or len(registry) < MAX_CLOUD_DEVICES):
             registry[device["id"]] = device
     # LAN-only lights seen before stay listed, offline, instead of vanishing.
     for device_id, sku in lan_known(cache).items():
@@ -1131,10 +1790,12 @@ def lan_known(cache):
 
 def lan_ips(cache, scanned):
     """Fresh scan results, plus addresses seen recently: a busy device can
-    miss one scan without dropping off the LAN."""
+    miss one scan without dropping off the LAN. A remembered address that is
+    not on a network this machine is on now is not carried over."""
     now = time.time()
-    known = {k: v for k, v in (cache.get("lan") or {}).items()
-             if isinstance(v, dict) and isinstance(v.get("ip"), str)
+    known = {k: v for k, v in as_dict(cache.get("lan")).items()
+             if norm_id(k) == k and isinstance(v, dict) and isinstance(v.get("ip"), str)
+             and lan_source_ok(v["ip"]) and norm_sku(v.get("sku")) == v.get("sku")
              and isinstance(v.get("seenAt"), (int, float)) and now - v["seenAt"] < LAN_IP_TTL}
     for device_id, info in scanned.items():
         known[device_id] = dict(info, seenAt=now)
@@ -1215,7 +1876,7 @@ def poll(max_age=300, refresh_devices=False, scan=True):
     started = time.time()
     config = load_config()
     cache = load_cache()
-    previous = read_json(STATE_PATH, {})
+    previous = read_state()
     extra = {"cloudError": "", "lanError": "", "lanHint": ""}
     if not is_configured(config):
         state = compose_state(config, {}, {}, {}, cache, extra)
@@ -1227,9 +1888,10 @@ def poll(max_age=300, refresh_devices=False, scan=True):
     if has_cloud(config):
         try:
             cloud = Cloud(api_key(config))
-            listed = cache.get("devices") or {}
-            if refresh_devices or time.time() - listed.get("fetchedAt", 0) > DEVICE_LIST_TTL:
-                raw = cloud.devices()
+            fetched_at = as_dict(cache.get("devices")).get("fetchedAt")
+            if (refresh_devices or not isinstance(fetched_at, (int, float))
+                    or not 0 <= time.time() - fetched_at <= DEVICE_LIST_TTL):
+                raw = storable_devices(cloud.devices())
                 update_file(CACHE_PATH, lambda c: c.update(devices={"fetchedAt": time.time(), "list": raw}))
                 cache["devices"] = {"fetchedAt": time.time(), "list": raw}
         except GoveeError as error:
@@ -1301,25 +1963,37 @@ def poll(max_age=300, refresh_devices=False, scan=True):
         due = [d for d in registry.values() if d["cloud"] and d["id"] not in fresh
                and time.time() - prev.get(d["id"], {}).get("updatedAt", 0) >= max_age]
 
+        late = "the Govee cloud took too long to answer"
+        # Counted from here, and never past the point where one more request
+        # (CLOUD_DEADLINE, the moment to hand it back, and the write below)
+        # would run into the run's own limit, whatever the run already spent
+        # on the device list, a lock or the LAN.
+        until, gave_up = time.monotonic() + POLL_CLOUD_BUDGET, threading.Event()
+        if _run_until:
+            until = min(until, _run_until[0] - CLOUD_DEADLINE - 5)
+
         def fetch(device):
+            if gave_up.is_set() or time.monotonic() > until:
+                return device["id"], None, late  # no new request; the rest keep their last reading
             try:
                 return device["id"], dict(read_cloud_state(cloud.state(device), device), via="cloud"), None
             except GoveeError as error:
+                if str(error) == late:
+                    gave_up.set()
                 return device["id"], None, str(error)
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for device_id, fields, error in pool.map(fetch, due):
-                if fields is not None:
-                    fresh[device_id] = fields
-                elif error:
-                    extra["cloudError"] = error
+        for device_id, fields, error in in_parallel(fetch, due):
+            if fields is not None:
+                fresh[device_id] = fields
+            elif error:
+                extra["cloudError"] = error
     if scan and not extra["lanError"]:
         for device_id, device in registry.items():
             if not device["cloud"] and device_id not in lan_status:
                 fresh[device_id] = {"online": False, "via": "lan"}
 
     with locked(STATE_LOCK):
-        previous = read_json(STATE_PATH, {})
+        previous = read_state()
         # A command that finished while this poll was out on the network
         # knows better than readings taken before it.
         newer = {d.get("id") for d in as_list(previous.get("devices"))
@@ -1331,9 +2005,69 @@ def poll(max_age=300, refresh_devices=False, scan=True):
     return state
 
 
-def current_state():
+def checked_device(raw):
+    """One device as read back from state.json, or None: the fields commands
+    rely on, each of the type and shape compose_state() wrote. The file is
+    ours, but it is read as a file: what it says is checked before use."""
+    if not isinstance(raw, dict):
+        return None
+    device_id, sku = raw.get("id"), raw.get("sku")
+    if not (isinstance(device_id, str) and device_id and norm_id(device_id) == device_id
+            and isinstance(sku, str) and sku and norm_sku(sku) == sku):
+        return None
+
+    def pair(value, default):
+        ok = (isinstance(value, list) and len(value) == 2 and all(type(v) is int for v in value)
+              and value[0] <= value[1])
+        return list(value) if ok else list(default)
+
+    snapshots = []
+    for option in as_list(raw.get("snapshots"))[:100]:
+        option = as_dict(option)
+        name, value = clean_text(option.get("name")), scene_value(option.get("value"))
+        if name and value is not None:
+            snapshots.append({"name": name, "kind": "snapshot", "instance": "snapshot", "value": value})
+    device = {field: raw.get(field) for field in FIELDS}
+    brightness = raw.get("brightness")
+    device.update({
+        "id": device_id, "sku": sku, "name": clean_text(raw.get("name") if isinstance(raw.get("name"), str) else "", sku),
+        "cloud": raw.get("cloud") is True, "hidden": raw.get("hidden") is True,
+        "kind": "plug" if raw.get("kind") == "plug" else "light",
+        "ip": raw["ip"] if isinstance(raw.get("ip"), str) else None,
+        "supports": {key: as_dict(raw.get("supports")).get(key) is True
+                     for key in ("power", "brightness", "color", "temp", "scenes")},
+        "brightnessRange": pair(raw.get("brightnessRange"), (1, 100)),
+        "tempRange": pair(raw.get("tempRange"), (2000, 9000)),
+        "snapshots": snapshots,
+        "power": raw["power"] if isinstance(raw.get("power"), bool) else None,
+        "online": raw["online"] if isinstance(raw.get("online"), bool) else None,
+        "mode": raw.get("mode") if raw.get("mode") in ("color", "temp", "scene") else None,
+        "color": raw["color"] if isinstance(raw.get("color"), str) and re.fullmatch(r"#[0-9a-fA-F]{6}", raw["color"]) else None,
+        "colorTemp": raw["colorTemp"] if type(raw.get("colorTemp")) is int and 1000 <= raw["colorTemp"] <= 10000 else None,
+        "brightness": brightness if type(brightness) is int and 0 <= brightness <= 100 else None,
+        "updatedAt": raw["updatedAt"] if isinstance(raw.get("updatedAt"), (int, float)) else 0,
+        "via": raw.get("via") if raw.get("via") in ("lan", "cloud") else "",
+        "lan": raw.get("lan") is True, "followsTheme": raw.get("followsTheme") is True,
+    })
+    return device
+
+
+def read_state():
+    """state.json as every part of the helper reads it: a dict whose devices,
+    if it has any, have each been through checked_device()."""
     state = read_json(STATE_PATH, {})
-    return state if state.get("devices") is not None else poll()
+    if not isinstance(state, dict):
+        return {}
+    if isinstance(state.get("devices"), list):
+        state["devices"] = [d for d in map(checked_device, first(state["devices"], MAX_LISTED)) if d]
+    else:
+        state.pop("devices", None)
+    return state
+
+
+def current_state():
+    state = read_state()
+    return state if "devices" in state else poll()
 
 
 def resolve(state, config, target):
@@ -1346,6 +2080,23 @@ def resolve(state, config, target):
             raise GoveeError("no lights found")
         return found
     by_id = {d["id"]: d for d in devices}
+    # The panel says which kind of thing it means, and gets exactly that or
+    # an error: "id:<device id>" or "group:<exact name>", never a guess. (A
+    # command queued for a group that has since been removed must not land on
+    # a light whose name happens to contain the group's.)
+    if wanted.startswith("id:"):
+        device = by_id.get(norm_id(wanted[3:]))
+        if device is None:
+            raise GoveeError("that light is no longer listed")
+        return [device]
+    if wanted.startswith("group:"):
+        members = config["groups"].get(wanted[6:])
+        found = [by_id[m] for m in members or [] if m in by_id]
+        if members is None:
+            raise GoveeError("that group no longer exists")
+        if not found:
+            raise GoveeError("that group has no devices that are online")
+        return found
     if norm_id(wanted) in by_id:
         return [by_id[norm_id(wanted)]]
     for name, members in config["groups"].items():
@@ -1376,13 +2127,27 @@ def scene_options(device, cloud, refresh=False):
     cached = as_dict(as_dict(load_cache().get("scenes")).get(device["id"]))
     fetched_at = cached.get("fetchedAt")
     if not refresh and isinstance(fetched_at, (int, float)) and time.time() - fetched_at < SCENE_TTL:
-        valid = [o for o in as_list(cached.get("options")) if isinstance(o, dict)
+        # Rebuilt from the checked values, not handed on as stored.
+        valid = [{"name": clean_text(o.get("name")), "kind": o["kind"] if o.get("kind") in ("scene", "diy") else "scene",
+                  "instance": o["instance"], "value": scene_value(o.get("value"))}
+                 for o in first(as_list(cached.get("options")), 500) if isinstance(o, dict)
                  and o.get("instance") in SCENE_INSTANCES and scene_value(o.get("value")) is not None
-                 and clean_text(o.get("name"))]
+                 and isinstance(o.get("name"), str) and clean_text(o.get("name"))]
         return valid + options
     fetched = cloud.scenes(device)
-    update_file(CACHE_PATH, lambda c: c.setdefault("scenes", {}).update(
-        {device["id"]: {"fetchedAt": time.time(), "options": fetched}}))
+
+    def remember(cache):
+        # Scene lists for at most MAX_SCENE_LISTS lights, the newest kept.
+        lists = {k: v for k, v in as_dict(cache.get("scenes")).items()
+                 if norm_id(k) == k and isinstance(as_dict(v).get("fetchedAt"), (int, float))}
+        lists[device["id"]] = {"fetchedAt": time.time(), "options": fit_items(fetched, MAX_SCENE_LIST_BYTES)}
+        newest = sorted(lists.items(), key=lambda kv: -kv[1]["fetchedAt"])[:MAX_SCENE_LISTS]
+        # Lists carried over, from an older version too, are held to the same size.
+        cache["scenes"] = {k: {"fetchedAt": v["fetchedAt"],
+                               "options": fit_items(as_list(as_dict(v).get("options")), MAX_SCENE_LIST_BYTES)}
+                           for k, v in newest}
+
+    update_file(CACHE_PATH, remember)
     return fetched + options
 
 
@@ -1434,12 +2199,15 @@ def supported(device, action):
 
 def patch_devices(changes, error=None, clear_error=False):
     """Merge field changes into state.json, under the lock."""
+    config = load_config()  # before the lock, not under it
+
     def change(state):
-        for device in state.get("devices") or []:
-            if device.get("id") in changes:
+        devices = [d for d in map(checked_device, first(as_list(state.get("devices")), MAX_LISTED)) if d]
+        for device in devices:
+            if device["id"] in changes:
                 device.update(changes[device["id"]])
-        config = load_config()
-        state["groups"] = group_view(config, state.get("devices") or [])
+        state["devices"] = devices
+        state["groups"] = group_view(config, devices)
         if error:
             state["error"] = {"message": error, "at": time.time()}
         elif clear_error:
@@ -1483,19 +2251,27 @@ def apply(target, action, value, only_on=False):
         raise GoveeError(f"no scene called {value!r} on those lights")
 
     before = {d["id"]: {f: d.get(f) for f in FIELDS + ("updatedAt", "via")} for d, _ in plan}
-    patch_devices({d["id"]: dict(optimistic(action, v, d), updatedAt=time.time()) for d, v in plan})
     done = {}
     try:
+        # Inside the try: from the moment the panel is shown the change,
+        # every way out of here either confirms it or takes it back.
+        patch_devices({d["id"]: dict(optimistic(action, v, d), updatedAt=time.time()) for d, v in plan})
         return send_plan(plan, action, cloud, before, done)
-    except GoveeError as error:
-        if not isinstance(error, TimedOut):
-            raise  # send_plan has already rolled back exactly the lights that failed
-        patch_devices({k: v for k, v in before.items() if k not in done}, error=str(error))
+    except GoveeError:
+        # send_plan rolls back the lights that failed and says why. If it
+        # could not get that far (its own write refused), take back whatever
+        # was not confirmed; the error it recorded, if any, is left alone.
+        with contextlib.suppress(GoveeError):
+            patch_devices({k: v for k, v in before.items() if k not in done})
         raise
-    except BaseException:
-        # Anything unexpected, a stop or a time-out included: the panel must
-        # not keep showing a change that was never confirmed.
-        patch_devices({k: v for k, v in before.items() if k not in done}, error="the command did not finish")
+    except BaseException as error:
+        # The deadline, a stop, or anything unexpected: the panel must not
+        # keep showing a change that was never confirmed. By now the run is
+        # leaving (see _leave): this cannot be interrupted, waits only
+        # briefly for the state lock, and the process ends right after.
+        message = str(error) if isinstance(error, TimedOut) else "the command did not finish"
+        with contextlib.suppress(GoveeError):
+            patch_devices({k: v for k, v in before.items() if k not in done}, error=message)
         raise
 
 
@@ -1538,7 +2314,10 @@ def send_plan(plan, action, cloud, before, done):
                 else:
                     rest.append((device, device_value))
         except GoveeError:
-            rest.extend(lan_plan)
+            # The LAN as a whole failed: the cloud takes what the LAN had not
+            # already done or handed over, each light once.
+            queued = {d["id"] for d, _ in rest}
+            rest.extend((d, v) for d, v in lan_plan if d["id"] not in done and d["id"] not in queued)
 
     def run_cloud(item):
         device, device_value = item
@@ -1548,16 +2327,17 @@ def send_plan(plan, action, cloud, before, done):
             if wake and not device.get("power") and action != "scene":
                 cloud_call(cloud, device, "power", True)
             cloud_call(cloud, device, action, device_value)
+            # Recorded here, the moment the cloud confirms it: if the run is
+            # stopped while other requests are still out, the rollback takes
+            # back exactly the lights that are not in `done`.
+            done[device["id"]] = {"via": "cloud", "updatedAt": time.time(), "online": True}
             return device["id"], None
         except GoveeError as error:
             return device["id"], str(error)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for device_id, error in pool.map(run_cloud, rest):
-            if error:
-                failures[device_id] = error
-            else:
-                done[device_id] = {"via": "cloud", "updatedAt": time.time(), "online": True}
+    for device_id, error in in_parallel(run_cloud, rest):
+        if error:
+            failures[device_id] = error
 
     changes = dict(done)
     for device_id in failures:
@@ -1584,7 +2364,8 @@ def cmd_setup(args):
     print("scenes, the plugin needs a Govee API key: Govee Home app → Profile →")
     print("settings (gear) → Apply for API Key. It arrives by email.\n")
     key = getpass.getpass("API key (leave empty for LAN only): ").strip()
-    signal.alarm(RUN_LIMITS["setup-save"])  # the clock starts once the key is in
+    signal.alarm(RUN_LIMITS["setup-save"])  # the clock starts once the key is in; main() set the handler
+    _run_until.append(time.monotonic() + RUN_LIMITS["setup-save"])
     result = save_setup(key)
     if result["keyStore"] == "none":
         print(f"\nLAN only. Found {result['devices']} light(s) on the network.")
@@ -1601,7 +2382,7 @@ def save_setup(key):
     if key:
         if not valid_key(key):
             raise GoveeError("that does not look like a Govee API key")
-        raw = Cloud(key).devices()  # proves the key works, before anything is stored
+        raw = storable_devices(Cloud(key).devices())  # proves the key works, before anything is stored
     with editing_config() as config:
         if key:
             store = store_key(config, key)
@@ -1653,7 +2434,7 @@ def cmd_forget_key(args):
 def cmd_poll(args):
     state = poll(max_age=args.max_age, refresh_devices=args.devices, scan=not args.no_lan)
     if args.print:
-        print(json.dumps(state, indent=2))
+        print(json.dumps(fit_state(state), indent=2))
 
 
 def describe(device):
@@ -1749,7 +2530,10 @@ def cmd_scenes(args):
             if label.lower() not in seen:
                 seen.add(label.lower())
                 names.append({"name": label, "kind": option["kind"]})
+    names = names[:500]
     if args.json:
+        # \u-escaped: the panel reads this in pieces, and a piece must not
+        # end inside a character.
         print(json.dumps(names))
     else:
         for option in names:
@@ -1762,8 +2546,8 @@ def cmd_group(args):
             print(f"{name}: {len(members)} device(s)")
         return
     name = clean_text(args.name, "", 40)
-    if not name or name.lower() == "all":
-        raise GoveeError("give the group a name (not 'all')")
+    if not group_name_ok(name):
+        raise GoveeError("give the group a name (not 'all', not a light's id, and not starting with id: or group:)")
     state = current_state()
     with editing_config() as config:
         existing = next((k for k in config["groups"] if k.lower() == name.lower()), None)
@@ -1797,6 +2581,12 @@ def follow_key(config, target):
     wanted = str(target).strip()
     if wanted.lower() == "all":
         return "all"
+    if wanted.startswith("group:"):
+        if wanted[6:] not in config["groups"]:
+            raise GoveeError("that group no longer exists")
+        return wanted[6:]
+    if wanted.startswith("id:"):
+        return single_device(wanted)["id"]
     group = next((k for k in config["groups"] if k.lower() == wanted.lower()), None)
     return group if group is not None else single_device(wanted)["id"]
 
@@ -1807,10 +2597,25 @@ def install_theme_hook(enabled):
     mode leaves it alone: it belongs to the real lights."""
     if DEMO:
         return
+    hooks = os.path.dirname(THEME_HOOK)
+    if not enabled and not os.path.isdir(hooks):
+        return  # no hooks folder, so no hook of ours to remove
+    private_dir(hooks)  # before anything in it is read, replaced or removed
+    # Only ever our own hook: a file of that name that is not a regular file
+    # of ours carrying our marker is someone else's, and is left alone.
+    ours = False
+    with contextlib.suppress(OSError):
+        info = os.lstat(THEME_HOOK)
+        with open(THEME_HOOK, "rb") as handle:
+            ours = (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and b"Installed by eld-govee" in handle.read(4096))
     if not enabled:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(THEME_HOOK)
+        if ours:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(THEME_HOOK)
         return
+    if os.path.lexists(THEME_HOOK) and not ours:
+        raise GoveeError(f"{THEME_HOOK} exists and is not this plugin's; remove it first")
     # The installed plugin's copy when there is one, so the hook keeps working
     # however this run was started; no PATH lookup, which could find another.
     installed = os.path.join(HOME, ".config", "omarchy", "plugins", "com.eldtechnologies.govee", "bin", "eld-govee")
@@ -1824,16 +2629,24 @@ def install_theme_hook(enabled):
         "# In the background, so the LAN round trip never holds up the theme change.\n"
         '"$exe" theme apply >/dev/null 2>&1 &\n'
     )
-    os.makedirs(os.path.dirname(THEME_HOOK), exist_ok=True)
-    write_atomic(THEME_HOOK, script, mode=0o755)
+    write_atomic(THEME_HOOK, script, mode=0o755)  # private_dir() checks the hooks folder first
 
 
 def theme_followers(config, state):
     """Every light that follows the theme, directly or through a group."""
     devices = {}
     for key in config["followTheme"]:
+        # A stored key is "all", a device id or a group's exact name, and is
+        # resolved as exactly that: one whose light or group is gone is
+        # skipped, never matched against light names.
+        if key == "all":
+            target = "all"
+        elif key in config["groups"]:
+            target = "group:" + key
+        else:
+            target = "id:" + str(key)
         with contextlib.suppress(GoveeError):  # a light or group since removed
-            for device in resolve(state, config, key):
+            for device in resolve(state, config, target):
                 devices[device["id"]] = device
     return list(devices.values())
 
@@ -1843,7 +2656,10 @@ def cmd_theme(args):
     if args.action == "apply":
         # From the theme-set hook: recolour the followers that are on. Lights
         # that are off stay off; a theme change should not light a room. One
-        # run at a time, and the colour is read last, so the newest theme wins.
+        # run at a time, and the colour is read last, so the newest theme
+        # wins, unless the run before is still out on a slow network after
+        # LOCK_WAIT: then this one gives up and the next theme change or
+        # refresh brings the lights in line.
         if not config["followTheme"] or not is_configured(config):
             return
         install_theme_hook(True)  # refresh a hook written by an older version
@@ -1897,9 +2713,8 @@ def cmd_demo(args):
         shutil.rmtree(DEMO_DIR, ignore_errors=True)
     # The paths are fixed when the helper starts, so a fresh run rebuilds
     # state.json from the config now in force.
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        subprocess.run([sys.executable, os.path.abspath(__file__), "poll", "--devices", "--max-age", "0"],
-                       check=False, timeout=60)
+    run_tool([sys.executable, os.path.abspath(__file__), "poll", "--devices", "--max-age", "0"],
+             timeout=35, limit=4096)
     update_file(STATE_PATH, lambda state: state.update(error=None))
     if args.action == "on":
         print("Demo mode on: made-up lights in the panel. Your own setup is untouched.")
@@ -2014,20 +2829,29 @@ def cmd_doctor(args):
     sys.exit(0 if ok else 1)
 
 
-def notify(message):
-    tool = shutil.which("notify-send")
+def notify(message=None):
+    """Tell the desktop that a command failed. The text is fixed: what went
+    wrong names lights and groups, and notify-send takes its text on its
+    command line, which every local user can read. The detail is on stderr
+    and in the panel."""
+    tool = find_tool("notify-send")
     if tool:
-        # Light names are neither markup nor options.
-        body = html.escape(message[:300], quote=False)
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run([tool, "-a", "Govee", "--", "Govee", body], timeout=5, check=False)
+        run_tool([tool, "-a", "Govee", "--", "Govee", "A command failed. Open the Govee panel for details."],
+                 timeout=3, limit=1024)
 
 
 def main():
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-    # A stop from the panel's watchdog or the session unwinds like an error,
-    # so a half-done command is rolled back.
-    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+    # A closed pipe is an error on the write (see CappedOutput and run_tool),
+    # never the end of the process: that would skip the rollback.
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    # Waiting for a child must not depend on what the launcher left behind:
+    # with SIGCHLD ignored the kernel reaps children itself.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    # The deadline, and a stop from the panel's watchdog or the session, all
+    # unwind the same way, so a half-done command is rolled back (see _leave).
+    # Set for every command, including the ones that arm the alarm later.
+    for stop in STOP_SIGNALS + (signal.SIGALRM,):
+        signal.signal(stop, _leave)
     parser = argparse.ArgumentParser(prog="eld-govee", description=__doc__.splitlines()[0])
     parser.add_argument("--version", action="version", version=f"%(prog)s {plugin_version()}")
     parser.add_argument("--notify", action="store_true", help="show errors as a desktop notification")
@@ -2114,37 +2938,99 @@ def main():
     sub.add_parser("dismiss", help="clear the last error (used by the panel)").set_defaults(func=cmd_dismiss)
     sub.add_parser("doctor", help="check the setup").set_defaults(func=cmd_doctor)
 
-    args = parser.parse_args()
-    limit = RUN_LIMITS.get(args.command, RUN_LIMIT)
-    if limit:
-        signal.signal(signal.SIGALRM, _timed_out)
-        signal.alarm(limit)
+    sys.stdout, sys.stderr = CappedOutput(sys.stdout), CappedOutput(sys.stderr)
+    # From here every way out is finish(): the except clauses only note what
+    # happened, and what is left (the message, the notification, the usage
+    # count) is done there, with stops held off.
+    code, message, tell = 1, "", False
+    try:  # see the last except: nothing gets out of here but through finish()
+        try:
+            argv = None
+            if sys.argv[1:] == ["--args-stdin"]:
+                signal.alarm(ARGS_WAIT)  # the first read has a deadline too
+                argv = stdin_args()
+                signal.alarm(0)
+            args = parser.parse_args(argv)
+            tell = args.notify
+            limit = RUN_LIMITS.get(args.command, RUN_LIMIT)
+            if limit:
+                signal.alarm(limit)
+                _run_until.append(time.monotonic() + limit)
+            # The folders everything is kept in, before anything in them is used.
+            private_dir(STATE_DIR)
+            private_dir(CONFIG_DIR)
+            args.func(args)
+            code, tell = 0, False
+        except TimedOut as error:
+            message = str(error)
+        except Stopped:
+            code, tell = 128 + (_leaving[0] if _leaving and _leaving[0] else signal.SIGTERM), False
+        except GoveeError as error:
+            message = str(error)
+        except SystemExit as error:  # argparse (usage, --help), doctor's result
+            code, tell = (error.code if isinstance(error.code, int) else 1), False
+        except OSError as error:  # a full or unwritable folder, mostly
+            where = error.filename if isinstance(error.filename, str) else "its files"
+            message = f"cannot use {where}: {error.strerror or type(error).__name__}"
+        except BaseException as error:  # a bug or bad data: say so in one line
+            # The kind of error only: its text can quote what it choked on.
+            message = f"unexpected error ({type(error).__name__})"
+    except BaseException:  # the deadline, landing in the few instructions between the two
+        pass
+    # finish() ends the process. A deadline or stop that lands before it has
+    # marked the run as leaving is raised here: go in once more (by then the
+    # mark is set, after which nothing is raised), and if even that comes
+    # back, end without the message.
+    for again in (False, True):
+        try:
+            finish(code, "" if again else message, tell and not again)
+        except BaseException:
+            continue
+    _hard_exit()
+
+
+def stdin_args():
+    """The arguments as one line of JSON on stdin, for the panel: a command
+    line is readable by every local user for as long as the run lasts, and
+    the panel's commands name lights, groups and scenes."""
+    line = sys.stdin.buffer.readline(65537)
     try:
-        args.func(args)
-    except TimedOut as error:
-        print(f"eld-govee: {error}", file=sys.stderr)
-        with contextlib.suppress(Exception):
-            flush_usage()
+        args = json.loads(line) if len(line) <= 65536 else None
+    except (ValueError, RecursionError):
+        args = None
+    if (not isinstance(args, list) or not 1 <= len(args) <= 600
+            or not all(isinstance(a, str) and len(a) <= 1024 for a in args)):
+        print("eld-govee: --args-stdin wants one line holding a JSON list of strings", file=sys.stderr)
+        raise SystemExit(2)
+    return args
+
+
+def finish(code, message="", tell=False):
+    """The one way out. The run is marked as leaving first, after which a
+    stop or a late deadline does nothing (see _leave) and only the hard limit
+    on what is left can end the process; children still running are killed,
+    and the process ends without waiting for any thread that may still be in
+    a socket. A deadline landing before the mark is the same exit: caught
+    here, or by the loop in main() that calls this again."""
+    try:
+        if not _leaving:
+            _start_leaving(0)
+    except BaseException:  # the deadline or a stop, in the instructions before the mark
+        if len(_leaving) < 2:
+            del _leaving[:]
+            _start_leaving(0)
+    with contextlib.suppress(Exception):
+        if message:
+            print(f"eld-govee: {message}", file=sys.stderr)
+        sys.stdout.flush()
         sys.stderr.flush()
-        # Worker threads may still be stuck in a socket; do not wait for them.
-        os._exit(1)
-    except GoveeError as error:
-        print(f"eld-govee: {error}", file=sys.stderr)
-        if args.notify:
-            notify(str(error))
-        sys.exit(1)
-    except KeyboardInterrupt:
-        sys.exit(130)
-    except Exception as error:  # a bug or bad data: say so in one line
-        message = f"unexpected error ({type(error).__name__}): {clean_text(error, '', 200)}"
-        print(f"eld-govee: {message}", file=sys.stderr)
-        if args.notify:
-            notify(message)
-        sys.exit(1)
-    finally:
-        signal.alarm(0)
+    with contextlib.suppress(Exception):
+        flush_usage()
+    if tell and message:
         with contextlib.suppress(Exception):
-            flush_usage()
+            notify()
+    kill_children()
+    os._exit(code)
 
 
 if __name__ == "__main__":

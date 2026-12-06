@@ -46,5 +46,5 @@ if [[ $purge == "--purge" ]]; then
   fi
   echo "Removed. Deleting the local copy does not revoke the API key with Govee."
 else
-  echo "Removed. Your config is still in $config_dir"
+  echo "Removed. Your config is still in $config_dir and the state in $state_dir"
 fi

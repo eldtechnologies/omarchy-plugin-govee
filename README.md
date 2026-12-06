@@ -12,7 +12,7 @@ command line.
 In the bar it is a single bulb. It lights up, in your theme's accent colour,
 while any light is on.
 
-Version 0.3.2 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
+Version 0.3.3 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
 
 > **Unofficial.** This is an independent community plugin. It is not made,
 > endorsed, or supported by Govee or by the Omarchy project.
@@ -197,8 +197,10 @@ eld-govee forget "H6072 6452"          # a LAN-only light that is gone
 eld-govee theme follow Office          # see Theme colours
 ```
 
-In `~/.config/hypr/bindings.lua`, `--notify` turns errors into desktop
-notifications. These keys are free in a stock Omarchy; check yours with
+In `~/.config/hypr/bindings.lua`, `--notify` shows a desktop notification
+when a command fails (a fixed sentence; the detail is in the panel and on
+stderr). Other users of the computer can read command lines, so name a
+light by its id there if its name is private. These keys are free in a stock Omarchy; check yours with
 `omarchy menu keybindings --print`:
 
 ```lua
@@ -257,13 +259,16 @@ library:
   carries the light's id. After the command it asks the light for its
   status, which confirms it heard. Commands go to the address the reply
   came from, never to an address named inside a packet.
-- **Cloud**: `openapi.api.govee.com/router/api/v1` over HTTPS with normal
-  certificate checks. Redirects are refused, so the key cannot be carried to
-  another host.
+- **Cloud**: `openapi.api.govee.com/router/api/v1` over HTTPS (TLS 1.2 or
+  newer, certificate and host name checked). Redirects are refused, so the
+  key cannot be carried to another host, and each request has one time
+  limit from name lookup to last byte.
 - **State**: the helper writes `state.json` before it sends a command, so the
   panel reacts at once, then writes the confirmed result, or rolls back and
   records the error. Concurrent runs are serialized with file locks, and LAN
-  work holds its own lock so two runs never compete for port 4002.
+  work holds its own lock so two runs never compete for port 4002. The panel
+  reads at most 1 MiB of that file, and passes its commands to the helper
+  on stdin rather than on the command line.
 
 ### The cloud quota
 
@@ -274,8 +279,8 @@ well under that:
 - LAN lights never use the cloud for state, and only fall back to it for
   commands when they go quiet.
 - The panel queues commands, and a newer change to the same light replaces
-  one still waiting. A slider drag or a wheel spin sends one request, not
-  dozens.
+  one still waiting. A slider drag or a wheel spin sends one request for
+  each light it changes, not dozens.
 - The panel footer shows today's count.
 
 ## Removing it
